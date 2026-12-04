@@ -16,6 +16,7 @@ The same token model as `$aird-delivery-loop` applies: **no long-lived all-remem
 - **Phase boundaries are checkpoints.** After each discovery phase (intake, discussion, recon, product/UX, risks, TRD, plan), write the outcome into the package and `STATE.md`. 
 - **The orchestrator holds decisions, not bulk.** Subagents read sources and write package files directly when their available tools permit it. Before assigning file authorship, check that the selected role has file-writing tools; otherwise give authorship to `docs` with the scoped brief and named source sections, and keep the read-only specialist for analysis. Do not broaden the specialist's permissions. Subagents return verdicts, key facts, and paths — not transcripts or file dumps. The orchestrator's working memory is the running decision table plus `STATE.md`, not the docs' contents.
 - **Pay for judgment, not for typing.** High-effort models go to judgment roles — `architect`, `architect-deep`, `reviewer`, `risk-analyst`, `cybersec`. Mechanical work — document edits, finding fixes, plan/index sync, the discovery summary — goes to the lighter configured agents (`docs`, `worker`, `explorer`) at low or medium effort. A subagent that inherits the orchestrator's model and effort is the most expensive way to retype a table.
+- **Authors who state facts must be able to check them.** An author whose document says how existing code behaves (a unique index, a status the API returns, which paths delete rows, when a frontend flag is read), or who must measure its file size or run `--strict`, gets a role with a shell — a `worker` or `explorer` agent with shell — not `docs`. Every such statement in `04-trd.md`, `05-api-contracts.md`, `06-data-models.md` and workorders carries the `path:line` it was read from; a claim without one is an assumption and is labelled so. `docs` is for edits that need no check. When the runtime silently replaces the requested model or role, record it in `STATE.md` Decisions and treat that author's factual claims as unchecked (eval `authors-cite-code`).
 - **Short-lived authors.** An agent re-reads its whole context on every call, so its cost grows roughly with the square of its lifetime: one author that wrote TRD, contracts, and data models in 154 calls at a 640k-token context cost 62M tokens, more than all of intake, discussion, reconnaissance, and probes together (74M). One author writes one document (or one section of a large one), is told the exact files and headings to read, and returns — budget about 40 calls and 150k context. An author that needs more was given too much: stop it and split the task, do not let it run on. Short, narrow agents are why the risk and discussion half of discovery is cheap; keep the authoring half the same shape.
 - **Continue an agent when the next step builds on its own work.** A new agent first re-reads its brief, the package and the sources: 50–200k tokens before it does anything. When the next step uses what an agent has just learned, send it to that agent as a continuation (in Software Factory: `sf_continue_agent`; elsewhere, a follow-up to the same subagent if the runtime allows it). Typical cases: the next probe of the same service with the same client and keys, a gap left in the document it has just written, the next phase of the same analysis (the RAT list, then the risk register). Start a new agent for a different task or document, or once the agent is past the author budget above (~150k context); Factory refuses a continuation at 300k or 60%. One package started 33 agents and continued none of them: six debuggers for one probe client, three `docs` agents to patch documents written minutes earlier, two risk analysts for one list (eval `continue-before-respawn`).
 - **Runtime probing is explorer work.** ssh, kubectl, curl, deploy checks, and log reading during reconnaissance run inside a scoped `explorer` (or a dedicated recon subagent) whose findings land in `codemap.md`/AIRD docs as evidence pointers. The main session never accumulates raw remote output.
@@ -51,7 +52,7 @@ is not "thorough" — it is a half-day that delivery will have to throw away.
 
 Scale the package to the task. The full set is the ceiling, not a mandate for every feature:
 
-- User-facing work: produce the UX block (`02-*`) and the minimal one-pass UI prototype (phase 4.5).
+- User-facing work: produce the UX contract needed by the changed flow. In policy-2 lite packages, a local change to an existing screen references the existing UI and verifies affected states; no new prototype is required unless interaction, layout direction or a new flow is undecided. New flows retain the UX/prototype gate.
 - Non-UI work (backend refactor, data/tooling change): skip the `02-*` UX block entirely — do not write a UX-framing filler. UX framing is required only for user-facing changes, same as the UI spec and prototype.
 - Small, low-risk features: keep each document concise (a short PRD, a few risk lines, a lean TRD) rather than merging files. `$aird-delivery-loop` reads `01-prd.md`, `03-risk-register.md`, `04-trd.md`, `07-implementation-plan.md`, `08-quality-gates.md`, and `09-dod.md` by name, so keep those filenames even when their content is minimal. Concise is fine; shallow is not. Note the reduced scope in `STATE.md`.
 
@@ -124,6 +125,8 @@ Create or update `00-intake.md` and initialize `STATE.md` from `assets/templates
 
 - `discovery_profile`: `lite` (localized reversible change, ≤5 implementation workorders), `standard` (cross-layer or single-service contract, ≤12), or `deep` (security, infrastructure, migrations, multi-service/API/data, high-impact rollout; ≤25; one accepted wave may hold the whole budget). Risk and irreversibility override change size — see `references/delivery-contract.md`.
 - `package_class`: `product` or `supporting`.
+
+For newly created packages set `efficiency_policy: 2`, `risk_flags` (an explicit list, empty only after checking), and a short `profile_reason` in STATE.md. Use `references/delivery-contract.md#Efficiency policy 2` for routing. Do not upgrade existing accepted packages implicitly.
 
 Then record:
 
@@ -595,6 +598,26 @@ or `external` workorder. A missing or empty answer, or a row without an
 existing `WO-` owner or a declared `EC-`, is a warning, fatal under the
 `--strict` run discovery must use.
 
+**Walk schedules, not states, and not as the TRD author.** A table written by
+the author of the design, from the design's own list of states, misses the
+races: in three consecutive deep packages most blocking findings of the final
+review were orderings nobody had played out — a period closed between the
+check and the commit, two workers committing the same key, a higher-priority
+rule taking operations from another rule's pool, a publication or a foreign
+pending change request landing between read and write (eval
+`schedule-walk-before-workorders`). So before any workorder is written, a
+second agent — not the one that wrote `04-trd.md`, with read access to the
+code — walks every asynchronous or external boundary as concrete schedules:
+for each write, "A reads the guard → another actor changes it → A commits";
+two workers on one key; a crash between commit and acknowledgement; every
+other writer of the same rows found by one `rg` over the code (imports,
+syncs, deletions, publications). Each schedule becomes a `Transition Closure`
+row naming the guard that makes it safe (lock taken in the same transaction,
+generation or lease check at commit, re-read under lock) with the `path:line`
+of the existing code it relies on, or a recovery owner. Rows it adds are
+merged by the orchestrator in the sync pass; the final review's item 8 then
+re-checks the table instead of discovering it.
+
 ### 7. Implementation Plan And Quality Gates
 
 Produce:
@@ -708,7 +731,7 @@ field the UI or API shows afterwards (last success dates, ages, counters,
 still erase the history a derived field is computed from (eval
 `irreversible-first-run-edge-case`).
 
-**Write workorders from a brief, not from the package.** Before any workorder is written, the orchestrator drafts the `07-implementation-plan.md` index table as the brief: one row per workorder with its objective, the exact TRD/contract/data-model sections (file + heading) it implements, write paths, `depends_on`, gates, and DoD items. Workorders are then written by one author on a lighter configured agent (`docs`/`worker`, low or medium effort) in batches of three or four, each batch with a fresh context that reads only its index rows and the named sections — never parallel writers that each load the whole package (four did, at 560k contexts, for 154M tokens). `08-quality-gates.md` and `09-dod.md` are separate short authors too, not the plan author's tail. Once a workorder exists its frontmatter owns scope: drop the write-path column from the index, keeping objective, sections, and `depends_on`, so the two cannot drift.
+**Write workorders from a brief, not from the package.** Before any workorder is written, the orchestrator drafts the `07-implementation-plan.md` index table as the brief: one row per workorder with its objective, the exact TRD/contract/data-model sections (file + heading) it implements, write paths, `depends_on`, gates, and DoD items. Workorders are then written by one author on a lighter configured agent (`docs`/`worker`, low or medium effort) in batches of three or four, each batch with a fresh context that reads only its index rows and the named sections — never parallel writers that each load the whole package (four did, at 560k contexts, for 154M tokens). `08-quality-gates.md` and `09-dod.md` are separate short authors too, not the plan author's tail. **These authors run one after another, never at the same time:** `05-api-contracts.md` before `06-data-models.md` (the second reads the first), `08-quality-gates.md` before `09-dod.md`, and workorder batches in sequence, each batch reading the files the previous batch wrote. Before the first batch, the index carries an ownership column: every code file the wave touches belongs to exactly one workorder, or to an explicit chain ordered by `depends_on`; a batch that needs a file outside its rows reports it instead of claiming it. Each rule (status code, error code, enum value, replace-or-merge semantics, who may do what) is written in one document and cited by heading elsewhere, never retold. Three parallel workorder authors in one package left six ownership seams and five rules stated differently, each a blocking finding (eval `sequential-authoring`). Once a workorder exists its frontmatter owns scope: drop the write-path column from the index, keeping objective, sections, and `depends_on`, so the two cannot drift.
 
 Build the smallest value-producing implementation wave first. Do not fully
 decompose a deep roadmap before Wave 1 can be reviewed and delivered. Later
@@ -924,6 +947,14 @@ come. Before the strict run they are applied in one pass: small edits by the
 orchestrator, the rest by one agent. Do not start a sync agent after each
 decision. A gap the author left in its own document goes back to that author as
 a continuation, not to a new agent.
+
+A user decision that arrives after the documents it changes were written (an
+interview answer that overturns an assumption the TRD already encodes) is
+applied by search, not by memory: `rg` the decision's keywords and the
+replaced option's terms across the package, list every hit in the decision
+table, and close each one in the sync pass — including acceptance scenarios
+and the impact estimate, which are the sites most often left on the old
+variant.
 
 Run the validator with `--strict` while `STATE.md` is still `discovery`, after
 all discovery artifacts and target-wave workorders are drafted but before the
@@ -1227,3 +1258,7 @@ End the response with the «Улучшение процесса» block required
 their comparison against previous AIRD runs, fired signals, and the generated
 proposals that need a user decision — or an explicit «системных отклонений
 нет».
+
+## Efficiency behavior checks
+
+When changing profile routing, use the local reversible, auth/migration and multi-service scenarios in `references/evals/efficiency.md`; evaluation is separate from ordinary discovery.

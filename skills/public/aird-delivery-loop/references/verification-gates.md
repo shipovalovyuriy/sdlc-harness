@@ -6,7 +6,7 @@ keywords and filenames are not classifiers.
 
 See the discovery skill's `references/gates.md` for the shared gate taxonomy. The table below lists required gate types by change
 category; it does not imply that every gate runs after every workorder. Use the
-delivery skill's Review Scheduling Policy: reviewer and QA run once after an
+[Verify the integrated wave](../SKILL.md#3-verify-the-integrated-wave): reviewer and QA run once after an
 integrated wave, while each slice implementer runs targeted tests after its own work. Never
 run a per-workorder reviewer. Stronger project gates may add test, runtime,
 security, or QA depth at the wave boundary, but do not change review cadence.

@@ -29,6 +29,7 @@ import {
   parseBlockList,
   parseExistentialRisks,
   parseFrontmatter,
+  profilePolicyProblem,
   parseGateDodMapping,
   parseStateBlockers,
   parseStateFindings,
@@ -36,6 +37,7 @@ import {
   parsePipeTable,
   section,
   writeScopeCovers,
+  lintFrontmatterYaml,
 } from './aird-contract.mjs';
 
 const args = process.argv.slice(2);
@@ -230,6 +232,20 @@ const statePath = join(packageDir, 'STATE.md');
 if (!existsSync(statePath)) fail(`STATE.md missing in ${packageDir}`);
 const stateText = read(statePath);
 const state = parseFrontmatter(stateText);
+// Strict-YAML frontmatter: Software Factory cannot read a header this lint
+// rejects and falls back to defaults, so it is an error in every mode.
+for (const rel of [
+  ...readdirSync(packageDir).filter((file) => file.endsWith('.md')),
+  ...(existsSync(join(packageDir, 'workorders')) ? readdirSync(join(packageDir, 'workorders')).filter((file) => file.endsWith('.md')).map((file) => `workorders/${file}`) : []),
+]) {
+  const path = join(packageDir, rel);
+  if (!statSync(path).isFile()) continue;
+  for (const problem of lintFrontmatterYaml(read(path))) {
+    err(`${rel}:${problem.line} frontmatter is not strict YAML: ${problem.message} (Software Factory falls back to defaults when it cannot parse it)`);
+  }
+}
+const policyProblem = profilePolicyProblem(state);
+if (policyProblem) err(policyProblem);
 const status = state.status;
 if (!Object.keys(state).length) warn('STATE.md has no YAML frontmatter block');
 if (!status) err('STATE.md frontmatter has no `status`');

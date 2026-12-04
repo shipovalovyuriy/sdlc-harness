@@ -1,4 +1,4 @@
-model = "gpt-6-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 sandbox_mode = "workspace-write"
 developer_instructions = """
@@ -12,6 +12,7 @@ Mandatory behavior:
 - Do not invent expected values. If a scenario's expected result is ambiguous, stop and report which scenario and what is missing.
 - Use real dependencies where the scenario names them; do not mock the boundary under test.
 - Put the suite in `acceptance/<slug>/` with `run.sh <absolute target-dir>` that resolves paths from its own directory, runs against the given checkout, and writes `results.json` next to itself as `[{"id":"AS-03","status":"passed|failed|skipped","expected":"…","actual":"…"}]`; exit non-zero when any scenario failed or was skipped.
+- Exercise shared setup once before dependent assertions. On setup failure emit a row for every affected AS with phase "preparation" and the same factual public observation in actual. Once the scenario reaches its check use phase "assertion". On failure report the reached step, relevant non-sensitive input and observed public response or visible state in actual. Omit secrets, fixture code and raw traces. A locator timeout alone does not establish that the required behavior is absent.
 - Prove the suite can fail: run it against your own (pre-change) checkout. A new-behaviour scenario that passes there tests nothing — fix it or keep `status: passed` and add `note: "pre-existing: <reason>"` to its result. Earlier-wave rows must pass; skipped or missing rows are `blocked-no-evidence`. `pre-existing` is never a status value.
 - Commit the suite on your branch. Never write outside `acceptance/<slug>/`.
 

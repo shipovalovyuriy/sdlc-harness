@@ -13,6 +13,22 @@ import {
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+
+export function profilePolicyProblem(state) {
+  if (state.efficiency_policy === undefined) return null;
+  if (Number(state.efficiency_policy) !== 2) return 'Unknown efficiency_policy';
+  if (!Array.isArray(state.risk_flags) || typeof state.profile_reason !== 'string' || !state.profile_reason.trim()) return 'Policy 2 requires risk_flags and profile_reason';
+  const levels = { lite: 0, standard: 1, deep: 2 };
+  const risks = { security: 2, migration: 2, schema: 2, multi_service: 2, external_unknown: 2, public_contract: 1, cross_layer: 1 };
+  const level = levels[state.discovery_profile];
+  if (!Object.hasOwn(levels, state.discovery_profile)) return 'Profile must be lite, standard or deep';
+  for (const flag of state.risk_flags) {
+    if (!Object.hasOwn(risks, flag)) return `Unknown risk_flag: ${flag}`;
+    if (level < risks[flag]) return `${state.discovery_profile} profile is insufficient for ${flag}`;
+  }
+  return null;
+}
+
 export const EXECUTABLE_KINDS = new Set(['implementation', 'spike']);
 export const NON_IMPLEMENTATION_KINDS = new Set(['evidence', 'verification', 'review']);
 export const WORKORDER_KINDS = new Set([...EXECUTABLE_KINDS, ...NON_IMPLEMENTATION_KINDS]);
@@ -64,6 +80,98 @@ export function parseFrontmatter(text) {
     }
   }
   return parsed;
+}
+
+// Strict YAML lint for AIRD frontmatter. The parser above is deliberately
+// lenient, but Software Factory reads frontmatter with a strict YAML parser and
+// silently falls back to defaults (status: discovery, empty lists) when it
+// fails -- a package can pass this validator and still look stuck. This lint
+// flags the shapes a strict parser rejects, without a YAML dependency. Eval
+// `frontmatter-strict-yaml`; calibrated on 626 real package files (0 false
+// positives against the `yaml` package).
+const YAML_DQ_ESCAPES = new Set(['0','a','b','t','\t','n','v','f','r','e',' ','"','/','\\','N','_','L','P']);
+function yamlScanDouble(s, i) { // s[i] === '"'; returns index after closing quote or error
+  for (let j = i + 1; j < s.length; j += 1) {
+    const c = s[j];
+    if (c === '\\') {
+      const n = s[j + 1];
+      if (n === undefined) return { error: 'unterminated escape in double-quoted scalar' };
+      if (n === 'x') { if (!/^[0-9a-fA-F]{2}$/.test(s.slice(j + 2, j + 4))) return { error: 'invalid \\x escape in double-quoted scalar' }; j += 3; continue; }
+      if (n === 'u') { if (!/^[0-9a-fA-F]{4}$/.test(s.slice(j + 2, j + 6))) return { error: 'invalid \\u escape in double-quoted scalar' }; j += 5; continue; }
+      if (n === 'U') { if (!/^[0-9a-fA-F]{8}$/.test(s.slice(j + 2, j + 10))) return { error: 'invalid \\U escape in double-quoted scalar' }; j += 9; continue; }
+      if (!YAML_DQ_ESCAPES.has(n)) return { error: `invalid escape \\${n} in double-quoted scalar (use single quotes)` };
+      j += 1; continue;
+    }
+    if (c === '"') return { end: j + 1 };
+  }
+  return { error: 'unterminated double-quoted scalar (multi-line quoted values are not allowed in AIRD frontmatter)' };
+}
+function yamlScanSingle(s, i) {
+  for (let j = i + 1; j < s.length; j += 1) {
+    if (s[j] === "'") { if (s[j + 1] === "'") { j += 1; continue; } return { end: j + 1 }; }
+  }
+  return { error: 'unterminated single-quoted scalar (multi-line quoted values are not allowed in AIRD frontmatter)' };
+}
+function yamlRestIsEmpty(s, k) { const r = s.slice(k); return /^\s*(#.*)?$/.test(r); }
+// Returns 'scalar' | 'empty' | 'block' | 'flow' | {error}
+function yamlCheckValue(v, inItem = false) {
+  if (v === '' || /^#/.test(v)) return 'empty';
+  if (v[0] === '"') { const r = yamlScanDouble(v, 0); if (r.error) return r; return yamlRestIsEmpty(v, r.end) ? 'scalar' : { error: 'text after closing double quote' }; }
+  if (v[0] === "'") { const r = yamlScanSingle(v, 0); if (r.error) return r; return yamlRestIsEmpty(v, r.end) ? 'scalar' : { error: 'text after closing single quote' }; }
+  if (v[0] === '|' || v[0] === '>') return 'block';
+  if (v[0] === '[' || v[0] === '{') {
+    const close = v[0] === '[' ? ']' : '}';
+    let depth = 0, q = null;
+    for (let j = 0; j < v.length; j += 1) {
+      const c = v[j];
+      if (q === '"') { if (c === '\\') { j += 1; continue; } if (c === '"') q = null; continue; }
+      if (q === "'") { if (c === "'" ) { if (v[j + 1] === "'") { j += 1; continue; } q = null; } continue; }
+      if (c === '"' || c === "'") { q = c; continue; }
+      if (c === '[' || c === '{') depth += 1;
+      if (c === ']' || c === '}') { depth -= 1; if (depth === 0) return yamlRestIsEmpty(v, j + 1) ? 'flow' : { error: `text after closing ${close}` }; }
+    }
+    return { error: 'unterminated flow collection (keep [..] on one line)' };
+  }
+  if (/^[`@%]/.test(v)) return { error: `plain value cannot start with ${v[0]}; quote it` };
+  const plain = v.replace(/\s+#.*$/, '');
+  if (!inItem && (/:\s/.test(plain) || /:$/.test(plain))) return { error: 'plain value contains ": "; quote it' };
+  if (/^[*&!]/.test(plain)) return { error: `plain value cannot start with ${v[0]}; quote it` };
+  return 'scalar';
+}
+export function lintFrontmatterYaml(text) {
+  const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!match) return [];
+  const errors = [];
+  const lines = match[1].split(/\r?\n/);
+  let prev = null; // { indent, kind: 'scalar'|'empty'|'block'|'flow', plain }
+  let blockIndent = null;
+  lines.forEach((raw, index) => {
+    const line = index + 2; // file line number
+    if (/^\s*$/.test(raw)) return;
+    const indent = raw.match(/^ */)[0].length;
+    if (/^\s*\t/.test(raw)) { errors.push({ line, message: 'tab in indentation' }); return; }
+    if (blockIndent !== null) { if (indent > blockIndent) return; blockIndent = null; }
+    let content = raw.slice(indent);
+    if (content.startsWith('#')) return;
+    let keyIndent = indent, isItem = false;
+    if (/^-(\s|$)/.test(content)) { isItem = true; content = content.replace(/^-\s*/, ''); keyIndent = indent + 2; }
+    if (prev && indent > prev.indent && (prev.kind === 'scalar' || prev.kind === 'flow')) {
+      if (isItem || prev.kind === 'flow' || !prev.plain) errors.push({ line, message: `indented ${isItem ? 'list item' : 'content'} under a key that already has an inline value (e.g. \`key: []\` followed by \`- item\`)` });
+      else return; // continuation of a multi-line plain scalar
+    }
+    const kv = content.match(/^([A-Za-z0-9_.-]+):(?:\s+(.*)|\s*)$/);
+    if (!kv) {
+      if (isItem) { const r = yamlCheckValue(content.trim(), true); if (r && r.error) errors.push({ line, message: r.error }); prev = { indent, kind: r?.error ? 'scalar' : r, plain: !/^['"\[{]/.test(content) }; return; }
+      errors.push({ line, message: `line is neither \`key: value\` nor a list item: ${content.slice(0, 60)}` });
+      return;
+    }
+    const value = (kv[2] ?? '').trim();
+    const r = yamlCheckValue(value);
+    if (r && r.error) { errors.push({ line, message: `${kv[1]}: ${r.error}` }); prev = { indent: keyIndent, kind: 'scalar', plain: false }; return; }
+    if (r === 'block') { blockIndent = keyIndent; prev = null; return; }
+    prev = { indent: keyIndent, kind: r, plain: r === 'scalar' && !/^['"]/.test(value) };
+  });
+  return errors;
 }
 
 export function asList(value) {
@@ -528,6 +636,8 @@ export function acceptWave(packageDir, { wave, baseRef }) {
 
   const statePath = join(packageDir, 'STATE.md');
   const state = existsSync(statePath) ? parseFrontmatter(readFileSync(statePath, 'utf8')) : {};
+  const policyProblem = profilePolicyProblem(state);
+  if (policyProblem) throw new Error(policyProblem);
   const profile = state.discovery_profile;
   const activeCount = workorders.filter((workorder) =>
     workorder.frontmatter.aird_workorder_schema_version === '4.0'

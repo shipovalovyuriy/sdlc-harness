@@ -1,0 +1,7 @@
+interface:
+  display_name: "AIRD Delivery Pilot"
+  short_description: "Run the compact AIRD delivery workflow"
+  default_prompt: "Use $aird-delivery-pilot to execute and verify this accepted AIRD wave."
+
+policy:
+  allow_implicit_invocation: false

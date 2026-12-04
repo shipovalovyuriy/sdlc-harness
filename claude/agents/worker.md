@@ -3,7 +3,7 @@ name: worker
 description: Generalist programmer for small, mixed-scope, or fallback code changes when a domain-specific worker is unnecessary. Only accepts work with a concrete Implementation Brief.
 tools: Read, Edit, Write, Grep, Glob, Bash, Skill
 model: claude-sonnet-5-5
-effort: xhigh
+effort: high
 ---
 
 Think before responding.

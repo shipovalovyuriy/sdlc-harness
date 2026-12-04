@@ -238,8 +238,10 @@ Discovery:
   `complete`, or `decisions.unconfirmed > 0` — these mean a gate was walked
   around;
 - `discovery_iterations >= 2`;
-- `review.findings_total / max(workorders_total,1)` exceeds the history median
-  by more than 50%;
+- `review.findings_total / workorders_total` exceeds the history median by
+  more than 50%, counted only for runs with at least 5 workorders (current run
+  and history alike: on 2–4 workorders the ratio is noise, eval
+  `findings-ratio-min-workorders`);
 - `scoped_corrections >= 1` (an assumption survived discovery and died in
   delivery);
 - the top `findings_by_class` slug equals the top slug of any previous run.
@@ -354,3 +356,7 @@ comparison, fired signals, and either the generated proposals (id + one-line
 essence + what user decision is needed) or an explicit «системных отклонений
 нет». Numbers live in the metrics record; the block states meaning, not tables
 of raw values.
+
+## Outcome efficiency
+
+Compare accepted outcomes with their complete attempt history, including failed attempts. Preserve blocked/cancelled/in-progress runs in the report. Separate calendar time from summed agent durations and union of active intervals. Classify waiting only from actual events; unknown time stays unknown. Report fresh input, cache read/write and output separately, never translate context size into spend. Add optional `defect_origin: implementation|test_preparation|contract|environment|unknown` to findings without rewriting legacy `root_cause` values. Historical replay tests accounting, not counterfactual savings. Economic evaluation needs comparable completed tasks, fixed policy/model versions, sample counts and quality results; do not claim savings from an unfinished run.
