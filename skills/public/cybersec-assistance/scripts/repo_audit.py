@@ -5,6 +5,8 @@ Offline repository security audit (safe-by-default).
 What it does:
 - Enumerates files (prefers `git ls-files` when available)
 - Scans for high-signal secret patterns and risky configuration/code patterns
+- Flags high-signal GitHub Actions workflow risks (.github/workflows)
+- With --history: scans added lines across git history for secrets that were later deleted
 - Outputs redacted JSON findings suitable for reporting
 
 What it does NOT do:
@@ -52,6 +54,8 @@ class Rule:
     confidence: str  # high/medium/low
     pattern: re.Pattern[str]
     recommendation: str
+    # When set, the rule only applies to files whose repo-relative path matches.
+    path_pattern: Optional[re.Pattern[str]] = None
 
 
 def _utc_now_iso() -> str:
@@ -136,6 +140,9 @@ def _iter_files(repo: Path, excludes: set[str]) -> Iterator[Path]:
             yield path
         return
     yield from _walk_files(repo, excludes)
+
+
+WORKFLOW_PATH = re.compile(r"(?:^|/)\.github/(?:workflows/[^/]+|actions/.+/action)\.ya?ml$")
 
 
 def _load_rules() -> list[Rule]:
@@ -260,6 +267,61 @@ def _load_rules() -> list[Rule]:
             pattern=p(r"^\s*ADD\s+https?://"),
             recommendation="Prefer `curl`/`wget` with checksum verification; avoid `ADD` remote URLs.",
         ),
+        Rule(
+            rule_id="gha.pull_request_target",
+            title="Workflow runs on pull_request_target",
+            severity="high",
+            category="ci-cd",
+            confidence="medium",
+            pattern=p(r"\bpull_request_target\b"),
+            recommendation="This trigger runs with repo secrets and a write token on fork PRs. Never check out or "
+            "run PR head code in it; prefer `pull_request`, or split into an unprivileged build + `workflow_run`.",
+            path_pattern=WORKFLOW_PATH,
+        ),
+        Rule(
+            rule_id="gha.template_injection",
+            title="Attacker-controlled expression expanded in workflow",
+            severity="high",
+            category="ci-cd",
+            confidence="medium",
+            pattern=p(
+                r"\$\{\{\s*github\.(?:event\.(?:issue|pull_request|comment|review|discussion|head_commit|commits|pages)"
+                r"\b[^}]*\.(?:title|body|message|name|email|ref|label|default_branch)|head_ref)\b"
+            ),
+            recommendation="If this expands inside `run:` or a script input it is shell injection. Pass the value "
+            "through `env:` and reference the quoted shell variable instead.",
+            path_pattern=WORKFLOW_PATH,
+        ),
+        Rule(
+            rule_id="gha.unpinned_action",
+            title="Third-party action not pinned to a commit SHA",
+            severity="medium",
+            category="supply-chain",
+            confidence="medium",
+            pattern=p(r"^\s*-?\s*uses:\s*(?!\./|docker://|actions/|github/)[\w.-]+/[\w./-]+@(?![0-9a-f]{40}\b)\S+"),
+            recommendation="Pin to a full 40-char commit SHA (keep the tag in a comment); tags and branches are mutable.",
+            path_pattern=WORKFLOW_PATH,
+        ),
+        Rule(
+            rule_id="gha.permissions_write_all",
+            title="Workflow grants write-all token permissions",
+            severity="medium",
+            category="ci-cd",
+            confidence="high",
+            pattern=p(r"^\s*permissions:\s*write-all\b"),
+            recommendation="Set `permissions: {}` at workflow level and grant the minimum per job.",
+            path_pattern=WORKFLOW_PATH,
+        ),
+        Rule(
+            rule_id="gha.secrets_inherit",
+            title="Reusable workflow called with secrets: inherit",
+            severity="low",
+            category="ci-cd",
+            confidence="high",
+            pattern=p(r"^\s*secrets:\s*inherit\b"),
+            recommendation="Pass only the named secrets the called workflow needs.",
+            path_pattern=WORKFLOW_PATH,
+        ),
     ]
 
 
@@ -280,15 +342,20 @@ def _scan_text(
 ) -> list[dict]:
     findings: list[dict] = []
     lines = text.splitlines()
+    rel_path = _normalize_path(repo, path).replace(os.sep, "/")
+    rules = [r for r in rules if r.path_pattern is None or r.path_pattern.search(rel_path)]
     for index, line in enumerate(lines, start=1):
         for rule in rules:
             match = rule.pattern.search(line)
             if not match:
                 continue
             raw_match = match.group(0)
-            redacted_match = (
-                "<redacted>" if "PRIVATE KEY" in raw_match.upper() else _redact_value(raw_match)
-            )
+            if rule.category != "secrets":
+                redacted_match = raw_match  # only secret matches need redaction
+            else:
+                redacted_match = (
+                    "<redacted>" if "PRIVATE KEY" in raw_match.upper() else _redact_value(raw_match)
+                )
             evidence_line = line
             if raw_match and raw_match in evidence_line and redacted_match:
                 evidence_line = evidence_line.replace(raw_match, redacted_match)
@@ -309,6 +376,69 @@ def _scan_text(
             if len(findings) >= max_findings_per_file:
                 return findings
     return findings
+
+
+def _scan_history(*, repo: Path, rules: list[Rule], max_commits: int, max_findings: int) -> tuple[list[dict], int]:
+    """Scan lines ADDED in any commit for secrets. Finds credentials deleted from the tree but still in history."""
+    secret_rules = [r for r in rules if r.category == "secrets"]
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(repo), "log", "--all", "-p", "-U0", "--no-color", "--no-textconv", "--no-ext-diff",
+             f"--max-count={max_commits}", "--format=%x01%H %cs"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+        )
+    except OSError:
+        return [], 0
+    findings: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    commits = 0
+    commit = date = file = ""
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if line.startswith("\x01"):
+            commit, _, date = line[1:].strip().partition(" ")
+            commits += 1
+            continue
+        if line.startswith("+++ "):
+            file = line[6:].strip() if line.startswith("+++ b/") else ""
+            continue
+        if not line.startswith("+") or not file or len(line) > 5000:
+            continue
+        for rule in secret_rules:
+            match = rule.pattern.search(line)
+            if not match:
+                continue
+            raw = match.group(0)
+            redacted = "<redacted>" if "PRIVATE KEY" in raw.upper() else _redact_value(raw)
+            key = (rule.rule_id, file, redacted)
+            if key in seen:
+                continue
+            seen.add(key)
+            still_present = (repo / file).exists()
+            findings.append(
+                {
+                    "id": f"history.{rule.rule_id}",
+                    "title": f"{rule.title} (git history)",
+                    "severity": rule.severity,
+                    "category": "secrets",
+                    "confidence": rule.confidence,
+                    "file": file,
+                    "line": None,
+                    "match": redacted,
+                    "evidence": f"added in commit {commit[:12]} ({date}): {redacted}"
+                    + ("" if still_present else " — file no longer in the tree, secret still in history"),
+                    "recommendation": "Treat as leaked: revoke/rotate the credential first. "
+                    "Rewriting history does not un-leak a pushed secret.",
+                }
+            )
+        if len(findings) >= max_findings:
+            proc.kill()
+            break
+    proc.wait()
+    return findings, commits
 
 
 def _severity_rank(severity: str) -> int:
@@ -367,6 +497,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=[],
         help=f"Directory name to exclude (repeatable). Defaults include: {', '.join(sorted(DEFAULT_EXCLUDES))}",
     )
+    parser.add_argument(
+        "--history",
+        action="store_true",
+        help="Also scan lines added across git history (all refs) for secrets",
+    )
+    parser.add_argument(
+        "--history-max-commits",
+        type=int,
+        default=5000,
+        help="Cap on commits read by --history (default: 5000)",
+    )
     args = parser.parse_args(argv)
 
     repo = Path(args.repo).resolve()
@@ -404,16 +545,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         )
 
+    history_commits: Optional[int] = None
+    if args.history:
+        history_findings, history_commits = _scan_history(
+            repo=repo, rules=rules, max_commits=args.history_max_commits, max_findings=500
+        )
+        all_findings.extend(history_findings)
+
     deduped = _dedupe(all_findings)
     payload = {
         "tool": "repo_audit",
-        "version": "0.1",
+        "version": "0.2",
         "generated_at": _utc_now_iso(),
         "repo": str(repo),
         "stats": {
             "files_scanned": files_scanned,
             "files_skipped": files_skipped,
             "rules": len(rules),
+            "history_commits_scanned": history_commits,
         },
         "summary": _build_summary(deduped),
         "findings": deduped,
