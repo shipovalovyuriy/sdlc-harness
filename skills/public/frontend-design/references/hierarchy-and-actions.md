@@ -63,6 +63,8 @@ If a page seems to have three primary buttons, it probably has zero.
 ## Quick Checks
 
 - Can a user identify the main action in three seconds?
+- Is the main action still visible with the largest realistic table or list on the page? If it
+  sits after growing content, move it per [content volume](content-volume.md).
 - Are supporting actions visually quieter than the primary one?
 - Does spacing show which labels, fields, and helper text belong together?
 - Does the interface still make sense if you mute most accent colors?

@@ -49,6 +49,11 @@ Side-by-side placement works only when both regions retain enough width for thei
 Scrolling is normal. The failure is making a user hunt through an unrelated dataset to find
 another task, not the mere existence of content below the fold.
 
+The same applies inside one section: actions, forms, totals, and messages rendered after a
+growing table disappear at realistic volume. Run the volume pass in
+[content volume](content-volume.md) and anchor commit and add actions to the viewport, not to
+the end of the content.
+
 ## Set Table And List Extent Deliberately
 
 - Distinguish an overview preview from a working table. A few rows can illustrate a summary;
