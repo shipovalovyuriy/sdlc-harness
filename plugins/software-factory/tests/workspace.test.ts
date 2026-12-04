@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
-import { nestedRepos, repoOfPath } from '../src/worktree.ts';
+import { ensureWorkspaceCheckout, nestedRepos, repoOfPath } from '../src/worktree.ts';
 
 function repo(path: string, file: string) {
   mkdirSync(path, { recursive: true });
@@ -22,6 +22,52 @@ test('repository of a workspace path is the deepest nested repository', () => {
   assert.equal(repoOfPath('./front/app/vendor-repo/a/**', repos), 'front/app/vendor-repo');
   assert.equal(repoOfPath('.agent/aird/x/evidence/a.txt', repos), null);
   assert.equal(repoOfPath('back/api', repos), 'back/api');
+});
+
+test('delivery checks out an existing AIRD branch and recovers a clone left by a failed start', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sf-workspace-existing-branch-'));
+  try {
+    const ws = join(dir, 'ws');
+    const gateway = join(ws, 'gateway');
+    const git = repo(gateway, 'main.go');
+    const packageRel = '.agent/aird/demo';
+    const pkg = join(gateway, packageRel);
+    const alias = join(ws, packageRel);
+    git('checkout', '-qb', 'aird/demo');
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, 'STATE.md'), 'ready for delivery');
+    git('add', packageRel); git('commit', '-qm', 'track the AIRD package');
+    const tip = git('rev-parse', 'HEAD');
+    mkdirSync(join(ws, '.agent', 'aird'), { recursive: true });
+    symlinkSync(pkg, alias);
+
+    for (const retry of [false, true]) {
+      const root = join(dir, retry ? 'retry' : 'first-start');
+      const overlay = join(root, 'ws', 'demo');
+      const checkout = join(overlay, 'gateway');
+      if (retry) {
+        mkdirSync(join(overlay, packageRel), { recursive: true });
+        execFileSync('git', ['clone', '--quiet', '--local', '--no-checkout', gateway, checkout]);
+        assert.equal(existsSync(join(checkout, 'main.go')), false);
+      }
+      const result = await ensureWorkspaceCheckout(ws, 'demo', root, ['gateway'], 'master', packageRel);
+      assert.equal(result.folder, overlay);
+      assert.equal(readFileSync(join(checkout, 'main.go'), 'utf8'), 'base');
+      assert.equal(execFileSync('git', ['-C', checkout, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), tip);
+      const state = join(overlay, packageRel, 'STATE.md');
+      assert.equal(realpathSync(state), realpathSync(join(checkout, packageRel, 'STATE.md')));
+      assert.equal(readFileSync(state, 'utf8'), 'ready for delivery');
+      writeFileSync(state, 'delivery evidence');
+      await ensureWorkspaceCheckout(ws, 'demo', root, ['gateway'], 'master', packageRel);
+      assert.equal(readFileSync(state, 'utf8'), 'delivery evidence', 'retry keeps edits in a complete checkout');
+    }
+    assert.equal(git('rev-parse', 'HEAD'), tip);
+    assert.equal(git('status', '--porcelain'), '');
+    assert.equal(realpathSync(alias), realpathSync(pkg));
+    assert.equal(readFileSync(join(pkg, 'STATE.md'), 'utf8'), 'ready for delivery');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('polyrepo workspace: delivery gets worktrees for written repositories only and never touches the user checkouts', async () => {
@@ -41,13 +87,19 @@ test('polyrepo workspace: delivery gets worktrees for written repositories only 
   assert.deepEqual(nestedRepos(ws), ['.agent', 'back/api', 'front/app']);
 
   let spawnCount = 0;
+  const threadMetadata = new Map<string, Record<string, unknown>>();
   const { bb, harness } = createFakePluginHost({ pluginId: 'software-factory', settings: { worktreeRoot: join(dir, 'worktrees') }, sdk: {
     system: { config: async () => ({ primaryHostId: 'host-fixture' }) },
     projects: { list: async () => [{ id: 'project-fixture', name: 'Fixture', sources: [{ path: ws, hostId: 'host-fixture', isDefault: true }] }] },
-    providers: { list: async () => [{ id: 'claude-code', available: true }], models: async () => ({ models: [] }) },
+    providers: { list: async () => [{ id: 'claude-code', available: true }, { id: 'codex', available: true }], models: async () => ({ models: [] }) },
     threads: {
       get: async ({ threadId }: any) => makeThreadResponse({ id: threadId, providerId: 'claude-code', status: 'idle' }),
-      spawn: async () => makeThreadResponse({ id: `thread-${++spawnCount}`, providerId: 'claude-code' }),
+      spawn: async (args: { pluginMetadata: Record<string, unknown> }) => {
+        const id = `thread-${++spawnCount}`;
+        threadMetadata.set(id, args.pluginMetadata);
+        return makeThreadResponse({ id, providerId: 'claude-code' });
+      },
+      getPluginMetadata: async ({ threadId }: { threadId: string }) => threadMetadata.get(threadId) ?? {},
       list: async () => [], send: async () => ({}),
     },
   } as any });
@@ -81,6 +133,33 @@ test('polyrepo workspace: delivery gets worktrees for written repositories only 
     assert.match(spawn, /Пакет AIRD:/);
     assert.match(spawn, /node_modules/);
     assert.doesNotMatch(spawn, /worktree на ветке|в worktree/);
+    assert.match(spawn, /\/aird-delivery-loop /);
+    assert.doesNotMatch(spawn, /aird-delivery-pilot/);
+
+    const pilot = await harness.behavior.callRpc('aird_start', {
+      id: 'fixture', stage: 'delivery', note: 'aird-delivery-pilot\nContinue accepted W1.',
+    }) as { threadId: string };
+    assert.equal(threadMetadata.get(pilot.threadId)?.deliveryPilot, true);
+    const pilotSpawn = JSON.stringify(harness.inspection.sdk.callsTo('threads.spawn').at(-1));
+    assert.match(pilotSpawn, /\/aird-delivery-pilot /);
+    assert.match(pilotSpawn, /Continue accepted W1/);
+    assert.doesNotMatch(pilotSpawn, /\/aird-delivery-loop /);
+
+    writeFileSync(join(overlay, '.agent', 'aird', 'demo', '.continue-here.md'),
+      '---\ncheckpoint_kind: proactive_handoff\n---\n');
+    await harness.behavior.callRpc('aird_continue', { id: 'fixture', threadId: pilot.threadId });
+    const successor = `thread-${spawnCount}`;
+    assert.equal(threadMetadata.get(successor)?.deliveryPilot, true);
+    assert.match(JSON.stringify(harness.inspection.sdk.callsTo('threads.spawn').at(-1)), /\/aird-delivery-pilot /);
+
+    const handoff = await harness.behavior.callAgentTool('sf_handoff', {}, { threadId: successor });
+    assert.equal(handoff.isError, undefined, JSON.stringify(handoff));
+    assert.equal(threadMetadata.get(`thread-${spawnCount}`)?.deliveryPilot, true);
+    assert.match(JSON.stringify(harness.inspection.sdk.callsTo('threads.spawn').at(-1)), /\/aird-delivery-pilot /);
+
+    await harness.behavior.callRpc('orchestrator_set', { stage: 'delivery', provider: 'codex', model: null, effort: null });
+    await harness.behavior.callRpc('aird_start', { id: 'fixture', stage: 'delivery', note: 'aird-delivery-pilot' });
+    assert.match(JSON.stringify(harness.inspection.sdk.callsTo('threads.spawn').at(-1)), /\$aird-delivery-pilot /);
 
     detail = await harness.behavior.callRpc('aird_detail', { id: 'fixture' });
     assert.equal(detail.deliveryReposReady, true); assert.equal(detail.summary.exists, true);

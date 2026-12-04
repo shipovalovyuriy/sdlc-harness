@@ -202,6 +202,15 @@ export const agentThreadSchema = z.object({
   tokens: z.number().nullish(),
   /** When Factory told this delivery worker its action budget was spent. */
   budgetSignalAt: z.number().nullish(),
+  executionState: z.string().nullish(),
+  /** What the thread is doing: background tasks that outlive its turn, the command in flight, its last message. */
+  activity: z.object({
+    background: z.array(z.object({ description: z.string(), startedAt: z.number() })),
+    command: z.object({ text: z.string(), startedAt: z.number() }).nullable(),
+    lastMessage: z.string().nullable(),
+    lastMessageAt: z.number().nullable(),
+    lastEventAt: z.number().nullable(),
+  }).nullish(),
 });
 export type AgentThread = z.infer<typeof agentThreadSchema>;
 
@@ -269,6 +278,7 @@ export const airdDetailSchema = z.object({
     recorded: z.number(),
   }),
   /** The current orchestrator session: its slices, context and handoffs; agents of the whole AIRD. */
+  efficiency: z.object({ outcome: z.enum(["accepted", "blocked", "in_progress"]), acceptedAt: z.number().nullable(), calendarMs: z.number().nullable() }).optional(),
   session: z.object({
     slices: z.number(),
     limit: z.number(),
@@ -276,12 +286,27 @@ export const airdDetailSchema = z.object({
     contextPct: z.number().nullable(),
     /** Agents launched for this AIRD and follow-ups sent to them instead of new agents. */
     agents: z.object({ started: z.number(), continued: z.number() }),
-    /** Tokens of all threads of this AIRD, by provider. */
-    tokens: z.object({ total: z.number(), byProvider: z.array(z.object({ provider: z.string(), tokens: z.number() })) }).optional(),
+    /** Observed processing of all AIRD threads, including superseded fallback sources and measured native agents. */
+    tokens: z.object({
+      total: z.number(), byProvider: z.array(z.object({ provider: z.string(), tokens: z.number() })),
+      byModel: z.array(z.object({
+        provider: z.string(), model: z.string().nullable(), sources: z.number(), nativeSources: z.number(),
+        total: z.number().nullable(), freshInput: z.number().nullable(), cacheRead: z.number().nullable(), cacheWrite: z.number().nullable(), output: z.number().nullable(),
+        durationMs: z.number().nullable(), partial: z.boolean(),
+      })).optional(),
+      timing: z.object({ observedWindowMs: z.number().nullable(), occupiedMs: z.number().nullable(), providerWaitMs: z.number().nullable(), openProviderWaits: z.number(), agentMs: z.number().nullable(), incomplete: z.boolean() }).optional(),
+      missingThreads: z.number().optional(), native: z.object({ detected: z.number(), measured: z.number() }).optional(), partial: z.boolean().optional(),
+    }).optional(),
     /** The latest subscription-limit state each provider reported (allowed / warning / blocked) and when its window resets. */
     limits: z.array(z.object({ provider: z.string(), status: z.string(), window: z.string().nullable(), resetsAt: z.number().nullable(), reportedAt: z.number() })).optional(),
     handoffs: z.array(z.object({ from: z.string(), to: z.string(), createdAt: z.number(), confirmedAt: z.number().nullable() })),
   }),
+  /** Right now: running threads, background tasks, and the latest orchestrator message. */
+  now: z.object({
+    working: z.boolean(),
+    items: z.array(z.object({ threadId: z.string(), role: z.string(), title: z.string(), kind: z.enum(["running", "background"]), text: z.string(), since: z.number().nullable() })),
+    orchestrator: z.object({ threadId: z.string(), status: z.string(), message: z.string().nullable(), at: z.number().nullable(), lastEventAt: z.number().nullable() }).nullable(),
+  }).optional(),
 });
 export type AirdDetail = z.infer<typeof airdDetailSchema>;
 
@@ -585,6 +610,7 @@ export const acceptanceSchema = z.object({
   branch: z.string().nullable(),
   wave: z.string().nullable(),
   gate: z.enum(["untested", "passed", "failed", "blocked"]),
+  evidenceState: z.enum(["valid", "stale", "missing", "blocked"]).optional(),
   baselineVerdict: z.string().nullable(),
   hasSuite: z.boolean(),
   /** The suite the test author registered: exactly what runs, against which base and working copy. */
@@ -609,6 +635,79 @@ export const acceptanceSchema = z.object({
   ),
 });
 export type Acceptance = z.infer<typeof acceptanceSchema>;
+
+// ------------------------------------------------ branches and checkouts
+
+export const gitCheckoutSchema = z.object({
+  path: z.string(),
+  kind: z.enum(["main", "worktree", "clone"]),
+  branch: z.string().nullable(),
+  sha: z.string().nullable(),
+  detached: z.boolean(),
+  dirty: z.number().nullable(),
+  date: z.string().nullable(),
+  subject: z.string().nullable(),
+  upstream: z.string().nullable(),
+  ahead: z.number().nullable(),
+  behind: z.number().nullable(),
+  unsynced: z.object({ ahead: z.number(), behind: z.number(), missing: z.boolean() }).nullable(),
+  missing: z.boolean(),
+  rebasing: z.string().nullable(),
+  /** The AIRD this working copy belongs to (its clone or acceptance copy). */
+  aird: z.object({ id: z.string(), slug: z.string(), title: z.string(), role: z.enum(["work", "acceptance"]) }).nullable(),
+  /** bb threads whose environment is this working copy (or a folder in it). */
+  threads: z.array(z.object({ id: z.string(), title: z.string().nullable(), status: z.string() })),
+  running: z.number(),
+});
+export type GitCheckout = z.infer<typeof gitCheckoutSchema>;
+
+export const gitBranchSchema = z.object({
+  name: z.string(),
+  sha: z.string(),
+  short: z.string(),
+  date: z.string().nullable(),
+  subject: z.string().nullable(),
+  author: z.string().nullable(),
+  remote: z.boolean(),
+  parent: z.string().nullable(),
+  ahead: z.number().nullable(),
+  behind: z.number().nullable(),
+  aheadOfParent: z.number().nullable(),
+  merged: z.boolean(),
+  upstream: z.string().nullable(),
+  track: z.string().nullable(),
+});
+export type GitBranch = z.infer<typeof gitBranchSchema>;
+
+export const gitRepoSchema = z.object({
+  path: z.string(),
+  /** Path inside the project folder (`back/pnl-service`), or the absolute path outside it. */
+  rel: z.string(),
+  checkouts: z.array(gitCheckoutSchema),
+  tree: z.object({
+    base: z.string().nullable(),
+    baseSha: z.string().nullable(),
+    baseDate: z.string().nullable(),
+    baseSubject: z.string().nullable(),
+    branches: z.array(gitBranchSchema),
+    hiddenRemote: z.number(),
+    flat: z.boolean(),
+  }),
+  error: z.string().nullable(),
+});
+export type GitRepo = z.infer<typeof gitRepoSchema>;
+
+export const gitOverviewSchema = z.object({
+  projectId: z.string(),
+  folders: z.array(z.string()),
+  worktreeRoot: z.string(),
+  generatedAt: z.number(),
+  tookMs: z.number(),
+  airds: z.array(z.object({ id: z.string(), slug: z.string(), title: z.string(), done: z.boolean(), archived: z.boolean() })),
+  repos: z.array(gitRepoSchema),
+  error: z.string().nullable(),
+});
+export type GitOverview = z.infer<typeof gitOverviewSchema>;
 
 const slugSchema = z
   .string()
@@ -824,6 +923,15 @@ export const rpcContract = defineRpcContract({
   folder_suggestions: {
     input: z.object({ projectId: z.string() }),
     output: z.object({ folders: z.array(z.string()) }),
+  },
+  git_overview: {
+    input: z.object({
+      projectId: z.string(),
+      remotes: z.boolean(),
+      /** Repository path → base branch chosen by the user. */
+      bases: z.record(z.string(), z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9._\/-]{0,199}$/u)).optional(),
+    }),
+    output: gitOverviewSchema,
   },
 });
 

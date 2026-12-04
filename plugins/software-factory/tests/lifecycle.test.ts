@@ -60,6 +60,65 @@ test('the validator rejects a stage history that skips a stage', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('release checks active workorders and transitive dependencies, plus gates without a wave owner', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'sf-release-gates-'));
+  const pkg = join(folder, '.agent', 'aird', 'demo');
+  mkdirSync(join(pkg, 'workorders'), { recursive: true });
+  const statePath = join(pkg, 'STATE.md');
+  const verifying = '---\naird_state_version: "4.0"\nstatus: verifying\nactive_wave: W1\n---\n';
+  writeFileSync(statePath, verifying);
+  for (const [id, wave, gates, dependencies] of [
+    ['WO-01', 'W1', 'G-01, G-02', 'WO-02'],
+    ['WO-02', 'W2', 'G-02', 'WO-03'],
+    ['WO-03', 'W2', 'G-03', ''],
+    ['WO-04', 'W2', 'G-02, G-07, G-14', ''],
+    ['WO-05', 'none', 'G-05', ''],
+  ]) {
+    writeFileSync(join(pkg, 'workorders', `${id}.md`), `---\nid: ${id}\nkind: implementation\nstatus: done\nwave: ${wave}\ngate_ids: [${gates}]\ndepends_on: [${dependencies}]\n---\n# ${id}\n`);
+  }
+  writeFileSync(join(pkg, '08-quality-gates.md'), [
+    '| Gate | Title | Status |',
+    '|---|---|---|',
+    ...['G-01', 'G-02', 'G-03', 'G-04', 'G-05', 'G-07', 'G-14'].map((id) =>
+      `| ${id} | Gate ${id} | ${id === 'G-07' ? 'blocked' : id === 'G-14' ? 'pending' : 'pass'} |`),
+  ].join('\n') + '\n');
+  const { bb, harness } = createFakePluginHost({ pluginId: 'software-factory', sdk: {
+    system: { config: async () => ({ primaryHostId: 'host-fixture' }) },
+    projects: { list: async () => [{ id: 'project-fixture', name: 'Fixture', sources: [{ path: folder, hostId: 'host-fixture', isDefault: true }] }] },
+    threads: { list: async () => [] },
+  } as any });
+  try {
+    await plugin(bb);
+    const db = bb.storage.database();
+    db.prepare(`INSERT INTO airds(id,project_id,folder,slug,title,created_at,archived,work_folder) VALUES ('fixture','project-fixture',?,?,?,0,0,?)`).run(folder, 'demo', 'Demo', folder);
+    db.prepare(`INSERT INTO threads(thread_id,aird_id,role,kind,stage,title,created_at) VALUES ('parent','fixture','aird-delivery-loop','orchestrator','delivery','Delivery',0)`).run();
+    const release = () => harness.behavior.callAgentTool('sf_transition', { to: 'ready_for_release' }, { threadId: 'parent' });
+    const setGate = (gateId: string, status: string | null) => harness.behavior.callRpc('gate_set', { airdId: 'fixture', gateId, status, note: null });
+
+    for (const gateId of ['G-01', 'G-02', 'G-03', 'G-04', 'G-05']) {
+      await setGate(gateId, 'failed');
+      const result = await release();
+      assert.equal(result.isError, true);
+      assert.match(text(result), new RegExp(`гейты не пройдены: ${gateId} \\(failed\\)`));
+      assert.equal(front(readFileSync(statePath, 'utf8')).status, 'verifying');
+      await setGate(gateId, null);
+    }
+    writeFileSync(statePath, verifying.replace('active_wave: W1\n', ''));
+    const legacy = await release();
+    assert.equal(legacy.isError, true);
+    assert.match(text(legacy), /G-07 \(blocked\), G-14 \(pending\)/);
+
+    writeFileSync(statePath, verifying);
+    const result = await release();
+    assert.equal(result.isError, undefined, text(result));
+    assert.equal(front(readFileSync(statePath, 'utf8')).status, 'ready_for_release');
+    const detail: any = await harness.behavior.callRpc('aird_detail', { id: 'fixture' });
+    assert.deepEqual(detail.gates.filter((gate: any) => ['G-07', 'G-14'].includes(gate.id)).map((gate: any) => [gate.id, gate.status]), [
+      ['G-07', 'blocked'], ['G-14', 'pending'],
+    ]);
+  } finally { await harness.lifecycle.dispose(); rmSync(folder, { recursive: true, force: true }); }
+});
+
 test('Factory owns stage transitions and the session budget: no skipped stage, no seventh slice, reset only after a confirmed handoff', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sf-lifecycle-')); const folder = join(dir, 'project'); mkdirSync(folder);
   const pkg = join(folder, '.agent', 'aird', 'demo'); mkdirSync(join(pkg, 'workorders'), { recursive: true });
@@ -74,6 +133,7 @@ test('Factory owns stage transitions and the session budget: no skipped stage, n
     providers: { list: async () => [{ id: 'claude-code', available: true }], models: async () => ({ models: [] }) },
     threads: {
       get: async ({ threadId }: any) => ({ ...makeThreadResponse({ id: threadId, providerId: 'claude-code', status: 'active' }), ...(usage ? { contextWindowUsage: usage } : {}) }),
+      getPluginMetadata: async () => ({}),
       spawn: async () => makeThreadResponse({ id: `thread-${++spawned}`, providerId: 'claude-code' }),
       list: async () => [], send: async () => ({}),
     },

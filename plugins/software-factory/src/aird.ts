@@ -769,7 +769,7 @@ export function deriveGateStatus(
   gate: RawGate,
   mentions: string[],
   evidenceNames: string[],
-  packageStatus: string,
+  releasePassed: boolean,
   openBlockerText = "",
 ): GateStatus {
   if (gate.tableStatus) {
@@ -796,7 +796,7 @@ export function deriveGateStatus(
   }
   if (reportStatus) return reportStatus;
   if (openBlockerText && new RegExp(`\\b${gate.id}\\b`, "u").test(openBlockerText)) return "blocked";
-  if (packageStatus === "ready_for_release" || isDoneStatus(packageStatus)) return "passed";
+  if (releasePassed) return "passed";
   if (evidenceNames.some((name) => name === gate.id || name.startsWith(`${gate.id}-`) || name.startsWith(`${gate.id}.`))) {
     return "evidence";
   }

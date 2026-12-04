@@ -1,8 +1,12 @@
 // Blind acceptance executes outside the implementer's checkout and returns
 // only scenario verdicts. Full process logs remain available to the user.
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 export interface ScenarioResult {
   id: string;
@@ -10,6 +14,7 @@ export interface ScenarioResult {
   expected: string | null;
   actual: string | null;
   note?: string | null;
+  phase?: "preparation" | "assertion";
 }
 
 export interface SuiteRun {
@@ -55,20 +60,39 @@ export function hasSuite(acceptanceFolder: string, slug: string): boolean {
 }
 
 const MAX_LOG = 300_000;
+const TERMINAL_ID_ALPHABET = "23456789abcdefghijkmnpqrstuvwxyz";
+const CANCELLED = "Прогон отменён";
+const TIMED_OUT = "Превышен таймаут прогона";
+export const G14_KEY = "ARK_GLM_API_KEY";
+
+export function usesG14ProjectEnvironment(projectId: string, slug: string, wave: string): boolean {
+  return projectId === "proj_2xg9z79dsx" && slug === "provayding-v-llm-proxy-w2" && wave === "W2";
+}
+
+function suiteError(error: string): SuiteRun {
+  return { exitCode: null, results: [], log: "", error };
+}
+
 function clip(value: unknown, max = 600): string | null {
   if (value === null || value === undefined) return null;
   const text = typeof value === "string" ? value : JSON.stringify(value);
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
-function readResults(dir: string): ScenarioResult[] {
-  const parsed: unknown = JSON.parse(readFileSync(join(dir, "results.json"), "utf8"));
+function readResults(dir: string, redact: (text: string) => string): ScenarioResult[] {
+  const path = join(dir, "results.json");
+  const raw = readFileSync(path, "utf8");
+  const safe = redact(raw);
+  // Discard generated results that echoed the credential. The report uses the filtered copy.
+  if (safe !== raw) rmSync(path);
+  const parsed: unknown = JSON.parse(safe);
   if (!Array.isArray(parsed) || parsed.some((r) => !r || typeof r.id !== "string" || !/^AS-\d+$/u.test(r.id))) {
     throw new Error("results.json должен быть массивом результатов с ID AS-NN");
   }
   return parsed.map((item) => ({
     id: item.id,
     status: item.status === "passed" ? "passed" : item.status === "failed" ? "failed" : "skipped",
+    phase: item.phase === "preparation" ? "preparation" : item.phase === "assertion" ? "assertion" : undefined,
     expected: clip(item.expected), actual: clip(item.actual ?? item.message), note: clip(item.note),
   }));
 }
@@ -78,25 +102,44 @@ function readResults(dir: string): ScenarioResult[] {
  * against `targetDir`. Nothing here derives a path: the caller passes the
  * registered suite and the checkout to judge.
  */
-export function runSuite(dir: string, targetDir: string, timeoutMs: number, signal?: AbortSignal): Promise<SuiteRun> {
+export async function runSuite(
+  dir: string, targetDir: string, timeoutMs: number, signal?: AbortSignal,
+  options?: SuiteEnvironment,
+): Promise<SuiteRun> {
+  if (!existsSync(join(dir, "run.sh"))) return suiteError(`Набор не найден: нет ${join(dir, "run.sh")}`);
+  if (!existsSync(targetDir)) return suiteError(`Проверяемая рабочая копия не найдена: ${targetDir}`);
+  if (signal?.aborted) return suiteError(CANCELLED);
+  const deadline = Date.now() + timeoutMs;
+  const resultsPath = join(dir, "results.json");
+  rmSync(resultsPath, { force: true });
+  if (existsSync(join(dir, "preflight.sh"))) {
+    const preflight = await runAcceptanceScript(dir, targetDir, "preflight.sh", Math.min(60_000, timeoutMs), signal, options);
+    if (preflight.exitCode !== 0 || preflight.error) {
+      return { ...preflight, error: `Подготовка preflight.sh: ${preflight.error ?? `код выхода ${preflight.exitCode}`}` };
+    }
+    rmSync(resultsPath, { force: true });
+  }
+  return runAcceptanceScript(dir, targetDir, "run.sh", deadline - Date.now(), signal, options);
+}
+
+type SuiteEnvironment = { env: NodeJS.ProcessEnv; secret: string };
+
+function runAcceptanceScript(
+  dir: string, targetDir: string, script: "run.sh" | "preflight.sh", timeoutMs: number,
+  signal?: AbortSignal, options?: SuiteEnvironment,
+): Promise<SuiteRun> {
+  if (signal?.aborted) return Promise.resolve(suiteError(CANCELLED));
+  if (timeoutMs <= 0) return Promise.resolve(suiteError(TIMED_OUT));
+  const secret = options?.secret;
+  const jsonSecret = secret ? JSON.stringify(secret).slice(1, -1) : "";
+  const redact = (text: string) => secret
+    ? text.replaceAll(jsonSecret, "[REDACTED]").replaceAll(secret, "[REDACTED]") : text;
+  const logLimit = MAX_LOG + jsonSecret.length;
   return new Promise((resolve) => {
-    if (!existsSync(join(dir, "run.sh"))) {
-      resolve({ exitCode: null, results: [], log: "", error: `Набор не найден: нет ${join(dir, "run.sh")}` });
-      return;
-    }
-    if (!existsSync(targetDir)) {
-      resolve({ exitCode: null, results: [], log: "", error: `Проверяемая рабочая копия не найдена: ${targetDir}` });
-      return;
-    }
-    if (signal?.aborted) {
-      resolve({ exitCode: null, results: [], log: "", error: "Прогон отменён" });
-      return;
-    }
-    rmSync(join(dir, "results.json"), { force: true });
     let log = "", error: string | null = null;
-    const child = spawn("bash", ["run.sh", targetDir], {
+    const child = spawn("bash", [script, targetDir], {
       cwd: dir, detached: process.platform !== "win32",
-      env: { ...process.env, AIRD_ACCEPTANCE_TARGET: targetDir, AIRD_ACCEPTANCE_RESULTS: join(dir, "results.json"), CI: "1" },
+      env: { ...(options?.env ?? process.env), AIRD_ACCEPTANCE_TARGET: targetDir, ...(script === "run.sh" ? { AIRD_ACCEPTANCE_RESULTS: join(dir, "results.json") } : {}), CI: "1" },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const stop = (reason: string) => {
@@ -106,23 +149,104 @@ export function runSuite(dir: string, targetDir: string, timeoutMs: number, sign
         else child.kill("SIGKILL");
       } catch { /* The process may have exited just before cancellation. */ }
     };
-    const abort = () => stop("Прогон отменён");
-    const timer = setTimeout(() => stop("Превышен таймаут прогона"), timeoutMs);
+    const abort = () => stop(CANCELLED);
+    const timer = setTimeout(() => stop(TIMED_OUT), timeoutMs);
     signal?.addEventListener("abort", abort, { once: true });
-    const append = (chunk: Buffer) => { log = (log + chunk.toString("utf8")).slice(0, MAX_LOG); };
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    const append = (chunk: string) => { log = (log + chunk).slice(0, logLimit); };
     child.stdout.on("data", append);
     child.stderr.on("data", append);
-    child.on("error", () => { error = "Не удалось запустить run.sh"; });
+    child.on("error", () => { error = `Не удалось запустить ${script}`; });
     child.on("close", (code, killedBy) => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
       if (killedBy) error ??= "Процесс прогона завершён сигналом";
       let results: ScenarioResult[] = [];
-      try { results = readResults(dir); }
-      catch { error ??= "run.sh не записал корректный results.json — нет доказательств"; }
-      resolve({ exitCode: code, results, log, error });
+      if (script === "run.sh") {
+        try { results = readResults(dir, redact); }
+        catch { error ??= "run.sh не записал корректный results.json — нет доказательств"; }
+      }
+      resolve({ exitCode: code, results, log: redact(log).slice(0, MAX_LOG), error });
     });
   });
+}
+
+type SuiteTerminals = Pick<BbPluginApi["sdk"]["terminals"], "create" | "get" | "close">;
+
+/** The PTY carries no suite output. Only the host-filtered report comes back over the local filesystem. */
+export async function runG14InProject(
+  terminals: SuiteTerminals, environmentId: string, launcher: string,
+  dir: string, targetDir: string, timeoutMs: number, signal: AbortSignal,
+): Promise<SuiteRun> {
+  if (signal.aborted) return suiteError(CANCELLED);
+  const exchange = mkdtempSync(join(tmpdir(), "sf-g14-"));
+  const terminalId = "term_" + Array.from(randomBytes(10),
+    (byte) => TERMINAL_ID_ALPHABET[byte % TERMINAL_ID_ALPHABET.length]).join("");
+  const deadline = Date.now() + timeoutMs;
+  // Give the on-host timeout time to stop the process group and write its report.
+  const wait = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs + 5_000)]);
+  let exited = false;
+  try {
+    writeFileSync(join(exchange, "request.json"), JSON.stringify({ dir, targetDir, deadline }), { mode: 0o600 });
+    let terminal = await terminals.create({
+      id: terminalId, scope: { kind: "environment", environmentId }, cols: 80, rows: 24,
+      title: "Factory G-14", start: { mode: "argv", argv: ["node", launcher, "--g14", exchange] },
+    });
+    while (terminal.status === "running" || terminal.status === "starting") {
+      await delay(500, undefined, { signal: wait });
+      terminal = await terminals.get({ terminalId, signal: wait });
+    }
+    exited = terminal.status === "exited";
+    if (signal.aborted) return suiteError(CANCELLED);
+    if (terminal.closeReason === "process-exit" && terminal.exitCode === 0) {
+      return JSON.parse(readFileSync(join(exchange, "report.json"), "utf8")) as SuiteRun;
+    }
+    return suiteError("Среда BB завершила запуск G-14 без отчёта Factory");
+  } catch {
+    return suiteError(signal.aborted ? CANCELLED : wait.aborted ? TIMED_OUT : "Не удалось выполнить G-14 в среде проекта BB");
+  } finally {
+    if (!exited) {
+      // The host can see cancellation even if its BB daemon disconnected.
+      rmSync(join(exchange, "request.json"), { force: true });
+      await terminals.close({ terminalId, mode: "force" }).catch(() => undefined);
+    }
+    rmSync(exchange, { recursive: true, force: true });
+  }
+}
+
+async function runG14OnHost(exchange: string): Promise<void> {
+  const request = join(exchange, "request.json");
+  const { dir, targetDir, deadline } = JSON.parse(readFileSync(request, "utf8"));
+  const secret = process.env[G14_KEY];
+  const controller = new AbortController();
+  for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"] as const) {
+    process.once(signal, () => controller.abort());
+  }
+  const watchCancel = setInterval(() => {
+    if (!existsSync(request)) controller.abort();
+  }, 250);
+  watchCancel.unref();
+  // BB supplies the environment of the selected project to the terminal.
+  // The suite gets only this project key and the runtime variables below.
+  const env: NodeJS.ProcessEnv = {};
+  for (const name of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL",
+    "BB_CLI", "BB_SERVER_URL", "BB_HOST_DAEMON_PORT"]) {
+    env[name] = process.env[name];
+  }
+  const remaining = deadline - Date.now();
+  const run = !secret?.trim() ? suiteError(`В среде проекта BB нет ${G14_KEY}`)
+    : remaining <= 0 ? suiteError(TIMED_OUT)
+    : await runSuite(dir, targetDir, remaining, controller.signal, {
+      secret, env: { ...env, [G14_KEY]: secret },
+    });
+  writeFileSync(join(exchange, "report.json"), JSON.stringify(run), { mode: 0o600 });
+}
+
+// Only the project terminal invokes this entry. The Factory server imports the module.
+if (process.argv[3] && isAbsolute(process.argv[3]) && process.argv[2] === "--g14"
+  && /(?:^|[/\\])acceptance\.ts$/u.test(process.argv[1] ?? "")) {
+  void runG14OnHost(process.argv[3]).catch(() => { process.exitCode = 1; });
 }
 
 /** The only verdict policy, shared by persistence, tool output and the UI. */
@@ -152,17 +276,37 @@ export function assessRun(
     if (byId.has(result.id)) blocked.push(`${result.id}: повторный результат`);
     byId.set(result.id, result);
   }
+  const preparationGroups = new Map<string | ScenarioResult, string[]>();
+  let waveAssertionFailed = false;
   let matched = 0;
   for (const scenario of scenarios) {
     const r = byId.get(scenario.id);
     if (!r && noResults) continue;
-    if (!r || r.status === "skipped") { blocked.push(`${scenario.id}: ${r ? "пропущен" : "теста нет в наборе"}`); continue; }
+    if (r?.phase === "preparation") {
+      const observation = r.actual?.trim() || "";
+      // Without a shared observation, keep the rows distinct.
+      const key = observation || r;
+      const ids = preparationGroups.get(key) ?? [];
+      ids.push(scenario.id);
+      preparationGroups.set(key, ids);
+      continue;
+    }
+    if (!r || r.status === "skipped") { blocked.push(`${scenario.id}: ${r ? "пропущен" : "теста нет в наборе"} — test-author должен предоставить результат`); continue; }
     const newOnBase = kind === "baseline" && currentIds.has(scenario.id);
     if (newOnBase) {
       if (r.status === "failed" || (r.status === "passed" && /^pre-existing:\s*\S/iu.test(r.note ?? ""))) matched++;
       else failures.push(`${scenario.id}: проходит до изменений; test-author должен исправить тест или указать note: pre-existing: <причина>`);
     } else if (r.status === "passed") matched++;
-    else failures.push(`${scenario.id}: НЕ ПРОШЁЛ. Ожидалось: ${scrub(scenario.then ?? r.expected)}. Получено: ${scrub(r.actual)}.`);
+    else {
+      if (kind === "wave") waveAssertionFailed = true;
+      failures.push(`${scenario.id}: НЕ ПРОШЁЛ. Ожидалось: ${scrub(scenario.then ?? r.expected)}. Получено: ${scrub(r.actual)}.`);
+    }
+  }
+  for (const [observation, ids] of preparationGroups) {
+    blocked.push(`${ids.join(", ")}: подготовка не завершена. Наблюдение: ${scrub(typeof observation === "string" ? observation : "нет наблюдения")}. Передай test-author; проверь общий шаг перед полным прогоном.`);
+  }
+  if (waveAssertionFailed) {
+    failures.push("Сверь достигнутый шаг и наблюдение с требованием AS. Подтверждённое нарушение передай исполнителю. Если причина неясна, запроси наблюдение из этого прогона; если тест противоречит требованию, передай спор reviewer. Для повторной правки по тому же симптому нужно новое наблюдение.");
   }
   if (kind === "wave" && run.exitCode !== null && run.exitCode !== 0) failures.push("run.sh завершился с ненулевым кодом");
   if (kind === "baseline" && run.exitCode === 0 && scenarios.some((s) => byId.get(s.id)?.status === "failed")) {
@@ -178,8 +322,8 @@ export function assessRun(
   }
   const breakdown = kind === "baseline"
     ? (() => {
-        const failing = scenarios.filter((sc) => byId.get(sc.id)?.status === "failed").length;
-        const previous = scenarios.filter((sc) => byId.get(sc.id)?.status === "passed").length;
+        const failing = scenarios.filter((sc) => currentIds.has(sc.id) && byId.get(sc.id)?.phase !== "preparation" && byId.get(sc.id)?.status === "failed").length;
+        const previous = scenarios.filter((sc) => byId.get(sc.id)?.phase !== "preparation" && byId.get(sc.id)?.status === "passed").length;
         return ` (${failing} падают — новое поведение, ${previous} проходят — прежнее поведение)`;
       })()
     : "";
@@ -188,4 +332,17 @@ export function assessRun(
 
 export function verdictText(results: ScenarioResult[], scenarios: { id: string; then: string | null }[], acceptanceFolder: string): string {
   return assessRun({ results, exitCode: 0, error: null, log: "" }, scenarios, "wave", new Set(), acceptanceFolder).text;
+}
+
+/** Only identical, evidenced preparation failures stop automatic retries. Assertions still use defect handling. */
+export function repeatedPreparationFailure(runs: Array<{ status: string; results: string | null }>): boolean {
+  const signature = (run: {status:string;results:string|null}) => {
+    if (run.status !== 'error') return null;
+    try {
+      const rows = JSON.parse(run.results ?? '[]') as ScenarioResult[];
+      if (!Array.isArray(rows) || !rows.some(r => r.phase === 'preparation')) return null;
+      return JSON.stringify(rows.filter(r => r.phase === 'preparation').map(r => [r.id,r.actual]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
+    } catch { return null; }
+  };
+  return runs.length >= 2 && signature(runs[0]!) !== null && signature(runs[0]!) === signature(runs[1]!);
 }

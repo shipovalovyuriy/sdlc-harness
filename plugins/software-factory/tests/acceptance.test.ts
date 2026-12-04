@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { assessRun, runSuite, selectScenarioScope, verdictText } from '../src/acceptance.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { assessRun, runG14InProject, runSuite, selectScenarioScope, usesG14ProjectEnvironment, verdictText } from '../src/acceptance.ts';
 const scenarios = [
   { id: 'AS-01', dodIds: ['DOD-01'], then: 'closed' },
   { id: 'AS-02', dodIds: ['DOD-02'], then: 'already closed' },
@@ -61,6 +64,152 @@ test('runner resolves paths from its directory, clears stale results, rejects ma
   } finally {rmSync(folder,{recursive:true,force:true});}
 });
 
+test('a preparation failure stops the suite and cannot create acceptance evidence', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'sf-preflight-'));
+  try {
+    writeFileSync(join(folder, 'run.sh'), `touch started
+printf '[{"id":"AS-01","status":"passed"}]' > "$AIRD_ACCEPTANCE_RESULTS"
+`);
+    writeFileSync(join(folder, 'preflight.sh'), 'echo "Error: test database unavailable" >&2; exit 3\n');
+    const blocked = await runSuite(folder, folder, 5_000);
+    assert.match(blocked.error ?? '', /Подготовка preflight.sh: код выхода 3/);
+    assert.match(blocked.log, /test database unavailable/);
+    assert.equal(existsSync(join(folder, 'started')), false);
+    assert.equal(assessRun(blocked, scenarios.slice(0, 1), 'wave', new Set()).status, 'error');
+    writeFileSync(join(folder, 'preflight.sh'), 'test "$1" = "$AIRD_ACCEPTANCE_TARGET"\n');
+    const passed = await runSuite(folder, folder, 5_000);
+    assert.equal(passed.error, null);
+    assert.equal(passed.results[0]?.status, 'passed');
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+const g14Launcher = fileURLToPath(new URL('../src/acceptance.ts', import.meta.url));
+
+function g14Fixture(env: NodeJS.ProcessEnv) {
+  const root = mkdtempSync(join(tmpdir(), 'sf-project-suite-'));
+  const dir = join(root, 'suite');
+  mkdirSync(dir);
+  const state: { output: string; launches: number; closes: number } = { output: '', launches: 0, closes: 0 };
+  let child: ChildProcess;
+  let done: Promise<void>;
+  let exit: { code: number | null } | undefined;
+  let id: string;
+  const session = () => ({
+    id, environmentId: 'env_example', hostId: 'host_example', initialCwd: root, createdAt: 0,
+    lastUserInputAt: null, updatedAt: 0, rows: 24, cols: 80, title: 'Factory G-14', threadId: null,
+    status: exit ? 'exited' as const : 'running' as const,
+    closeReason: exit ? 'process-exit' as const : null, exitCode: exit?.code ?? null,
+  });
+  const terminals: Parameters<typeof runG14InProject>[0] = {
+    async create({ id: terminalId, scope, start }) {
+      assert.deepEqual(scope, { kind: 'environment', environmentId: 'env_example' });
+      assert.ok(start?.mode === 'argv');
+      assert.match(terminalId ?? '', /^term_[23456789abcdefghijkmnpqrstuvwxyz]{10}$/u);
+      id = terminalId!;
+      state.launches++;
+      child = spawn(process.execPath, start.argv.slice(1), { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      child.stdout!.on('data', (chunk) => { state.output += chunk; });
+      child.stderr!.on('data', (chunk) => { state.output += chunk; });
+      done = new Promise((resolve) => child.once('close', (code) => {
+        exit = { code };
+        resolve();
+      }));
+      return session();
+    },
+    async get() { return session(); },
+    async close() {
+      state.closes++;
+      child.kill('SIGHUP');
+      await done;
+      return session();
+    },
+  };
+  return {
+    dir, state,
+    script: (body: string) => writeFileSync(join(dir, 'run.sh'), body),
+    run: (timeoutMs = 2_000, signal = new AbortController().signal) =>
+      runG14InProject(terminals, 'env_example', g14Launcher, dir, root, timeoutMs, signal),
+    remove: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+test('only the authorized project, AIRD and wave use the G-14 project environment', () => {
+  assert.equal(usesG14ProjectEnvironment('proj_2xg9z79dsx', 'provayding-v-llm-proxy-w2', 'W2'), true);
+  assert.equal(usesG14ProjectEnvironment('other-project', 'provayding-v-llm-proxy-w2', 'W2'), false);
+  assert.equal(usesG14ProjectEnvironment('proj_2xg9z79dsx', 'other-aird', 'W2'), false);
+  assert.equal(usesG14ProjectEnvironment('proj_2xg9z79dsx', 'provayding-v-llm-proxy-w2', 'W1'), false);
+});
+
+test('G-14 receives only the allowed project secret and redacts logs and results before reporting', async () => {
+  const fixture = g14Fixture({ PATH: '/usr/bin:/bin', ARK_GLM_API_KEY: 'synthetic-allowed', ARK_API_KEY: 'synthetic-other' });
+  try {
+    writeFileSync(join(fixture.dir, 'preflight.sh'), `set -eu
+test -n "$ARK_GLM_API_KEY"
+test -z "\${ARK_API_KEY+x}"
+test "$1" = "$AIRD_ACCEPTANCE_TARGET"
+touch preflight-passed
+`);
+    fixture.script(`set -eu
+test -f preflight-passed
+test -n "$ARK_GLM_API_KEY"
+test -z "\${ARK_API_KEY+x}"
+test "$1" = "$AIRD_ACCEPTANCE_TARGET"
+printf 'secret: %s\\n' "$ARK_GLM_API_KEY"
+printf '[{"id":"AS-01","status":"failed","actual":"%s"}]' "$ARK_GLM_API_KEY" > "$AIRD_ACCEPTANCE_RESULTS"
+exit 7
+`);
+    const run = await fixture.run();
+    assert.equal(run.error, null);
+    assert.equal(run.exitCode, 7);
+    assert.equal(run.log, 'secret: [REDACTED]\n');
+    assert.equal(run.results[0]?.actual, '[REDACTED]');
+    assert.equal(existsSync(join(fixture.dir, 'results.json')), false);
+    assert.equal(fixture.state.output, '');
+  } finally {
+    fixture.remove();
+  }
+});
+
+test('G-14 refuses to start the suite when the key is missing', async () => {
+  const fixture = g14Fixture({ PATH: '/usr/bin:/bin', ARK_API_KEY: 'synthetic-other' });
+  try {
+    fixture.script('touch launched\n');
+    const controller = new AbortController();
+    controller.abort();
+    assert.match((await fixture.run(2_000, controller.signal)).error ?? '', /отменён/);
+    assert.equal(fixture.state.launches, 0);
+    assert.match((await fixture.run()).error ?? '', /ARK_GLM_API_KEY/);
+    assert.equal(existsSync(join(fixture.dir, 'launched')), false);
+  } finally {
+    fixture.remove();
+  }
+});
+
+test('G-14 enforces host timeout and closes an active terminal on cancellation', async () => {
+  const env = { PATH: '/usr/bin:/bin', ARK_GLM_API_KEY: 'synthetic-allowed' };
+  const timed = g14Fixture(env);
+  const cancelled = g14Fixture(env);
+  try {
+    timed.script('exec sleep 10\n');
+    assert.match((await timed.run(500)).error ?? '', /таймаут/);
+    const controller = new AbortController();
+    cancelled.script('touch launched\nexec sleep 10\n');
+    const run = cancelled.run(3_000, controller.signal);
+    for (let attempt = 0; attempt < 40 && !existsSync(join(cancelled.dir, 'launched')); attempt++) {
+      await delay(25);
+    }
+    controller.abort();
+    assert.match((await run).error ?? '', /отменён/);
+    assert.equal(existsSync(join(cancelled.dir, 'launched')), true);
+    assert.equal(cancelled.state.closes, 1);
+  } finally {
+    timed.remove();
+    cancelled.remove();
+  }
+});
+
 test('a suite that never ran is reported once as an environment or suite failure, not as missing tests', () => {
   const log = "file:///secret/acceptance/demo/report.mjs:33\nReferenceError: Cannot access 'shorten' before initialization\n    at file:///secret/acceptance/demo/report.mjs:33:52";
   const verdict = assessRun({ results: [], exitCode: 1, error: 'run.sh не записал корректный results.json — нет доказательств', log }, scenarios, 'baseline', new Set(['AS-01']), '/secret/acceptance');
@@ -69,4 +218,37 @@ test('a suite that never ran is reported once as an environment or suite failure
   assert.match(verdict.text, /Верни test-author/);
   assert.doesNotMatch(verdict.text, /теста нет в наборе/);
   assert.doesNotMatch(verdict.text, /\/secret\/|report\.mjs/);
+});
+
+test('preparation failures cannot establish red-first or blame product assertions', () => {
+ const run = { exitCode: 1, error: null, log: '', results: [{ id: 'AS-01', status: 'failed' as const, phase: 'preparation' as const, expected: 'queued', actual: 'daily attempts exhausted' }] };
+ for (const kind of ['baseline', 'wave'] as const) {
+  const result = assessRun(run, [{id:'AS-01',then:'queued'}], kind, new Set(['AS-01']));
+  assert.equal(result.status,'error'); assert.match(result.text,/подготовка не завершена/);
+ }
+});
+
+test('identical preparation loops stop, changed fixture errors and assertion failures do not misclassify', async () => {
+ const {repeatedPreparationFailure}=await import('../src/acceptance.ts');
+ const row={status:'error',results:JSON.stringify([{id:'AS-01',phase:'preparation',actual:'daily quota'}])};
+ assert.equal(repeatedPreparationFailure([row,row]),true);
+ assert.equal(repeatedPreparationFailure([row,{...row,results:row.results!.replace('daily quota','service unavailable')}]),false);
+ assert.equal(repeatedPreparationFailure([row,{...row,status:'failed'}]),false);
+});
+
+test('shared setup failures are routed once while an independent assertion remains visible', () => {
+  const rows = [
+    {...result('AS-01', 'failed'), phase: 'preparation', actual: 'HTTP 403 registry disabled'},
+    {...result('AS-02', 'skipped'), phase: 'preparation', actual: 'HTTP 403 registry disabled'},
+    {...result('AS-03', 'failed'), phase: 'assertion', actual: 'GET returned the wrong amount'},
+  ];
+  const wave = assessRun(run(rows, 1), scenarios, 'wave', new Set());
+  assert.equal(wave.status, 'error');
+  assert.match(wave.text, /AS-01, AS-02: подготовка не завершена/);
+  assert.equal(wave.text.match(/registry disabled/g)?.length, 1);
+  assert.match(wave.text, /AS-03: НЕ ПРОШЁЛ/);
+  assert.match(wave.text, /новое наблюдение/);
+  const base = assessRun(run(rows, 1), scenarios, 'baseline', new Set(scenarios.map(s => s.id)));
+  assert.match(base.text, /1 падают/);
+  assert.doesNotMatch(base.text, /повторной правки/);
 });

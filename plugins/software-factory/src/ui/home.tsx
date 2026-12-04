@@ -20,7 +20,7 @@ import {
 } from "./data";
 import { Dot, EmptyState, ErrorText, Field, Pill, ProgressBar, Select, Tabs, TextArea, TextInput } from "./kit";
 import { MAX_FILE_BYTES, MaterialsPicker, uploadMaterials, usePasteFiles } from "./materials";
-import { HomeQuestions, useQuestions } from "./questions";
+import { useQuestions } from "./questions";
 import { SecretsDialog } from "./secrets-dialog";
 
 type Filter = "active" | "done" | "archived";
@@ -37,17 +37,30 @@ function readStoredProject(): string {
 export function HomeView({
   onOpen,
   onAgents,
+  onGit,
   onMetrics,
   onQuestions,
   onOpenQuestion,
 }: {
   onOpen: (id: string) => void;
   onAgents: () => void;
+  onGit: (projectId: string | null) => void;
   onMetrics: () => void;
   onQuestions: () => void;
   onOpenQuestion: (airdId: string) => void;
 }) {
   const { data, error, loading, refetch } = useOverview();
+  const { questions, error: questionsError, reload: reloadQuestions } = useQuestions(null, false);
+  const { openQuestionCount, questionsByAird } = useMemo(() => {
+    const questionsByAird = new Map<string, number>();
+    let openQuestionCount = 0;
+    for (const question of questions ?? []) {
+      if (question.status !== "open") continue;
+      openQuestionCount++;
+      if (question.airdId) questionsByAird.set(question.airdId, (questionsByAird.get(question.airdId) ?? 0) + 1);
+    }
+    return { openQuestionCount, questionsByAird };
+  }, [questions]);
   const [projectId, setProjectId] = useState<string>(readStoredProject);
   const [filter, setFilter] = useState<Filter>("active");
   const [query, setQuery] = useState("");
@@ -81,7 +94,8 @@ export function HomeView({
     .filter((aird) =>
       filter === "archived" ? aird.archived : filter === "done" ? aird.done && !aird.archived : !aird.done && !aird.archived,
     )
-    .filter((aird) => !needle || `${aird.title} ${aird.slug} ${aird.status}`.toLowerCase().includes(needle));
+    .filter((aird) => !needle || `${aird.title} ${aird.slug} ${aird.status}`.toLowerCase().includes(needle))
+    .sort((a, b) => Number(questionsByAird.has(b.id)) - Number(questionsByAird.has(a.id)));
   const projectName = new Map(projects.map((p) => [p.id, p.name]));
 
   return (
@@ -116,7 +130,15 @@ export function HomeView({
           ))}
         </nav>
         <div className="space-y-0.5 border-t border-border p-2">
-          <QuestionsLink onClick={onQuestions} />
+          <QuestionsLink count={openQuestionCount} onClick={onQuestions} />
+          <button
+            type="button"
+            onClick={() => onGit(project?.id ?? null)}
+            className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm text-muted-foreground hover:bg-state-hover hover:text-foreground"
+          >
+            <Icon name="GitBranch" className="size-4" />
+            Ветки и чекауты
+          </button>
           <button
             type="button"
             onClick={onMetrics}
@@ -158,11 +180,15 @@ export function HomeView({
               </p>
             </div>
             <div className="flex items-center gap-2">
-              <Button variant="ghost" size="icon" aria-label="Обновить" onClick={refetch} disabled={loading}>
+              <Button variant="ghost" size="icon" aria-label="Обновить" onClick={() => { refetch(); reloadQuestions(); }} disabled={loading}>
                 <Icon name="ArrowReloadHorizontal" className={cn("size-4", loading && "animate-spin")} />
               </Button>
               {project ? (
                 <>
+                  <Button variant="outline" size="sm" onClick={() => onGit(project.id)}>
+                    <Icon name="GitBranch" className="size-4" />
+                    Ветки
+                  </Button>
                   <Button variant="outline" size="sm" onClick={() => setFoldersOpen(true)}>
                     <Icon name="Folder02" fallback="Folder" className="size-4" />
                     Папки
@@ -177,14 +203,22 @@ export function HomeView({
                 <Icon name="Plus" className="size-4" />
                 Проект
               </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="md:hidden"
+                onClick={onQuestions}
+                aria-label={openQuestionCount ? `Вопросы агентов, ждут ответа: ${openQuestionCount}` : "Вопросы агентов"}
+              >
+                <Icon name="MessageQuestion" fallback="CircleQuestion" className="size-4" />
+                {openQuestionCount > 0 ? <Pill tone="warn">{openQuestionCount}</Pill> : null}
+              </Button>
               <Button size="sm" onClick={() => setCreateOpen(true)} disabled={projects.length === 0}>
                 <Icon name="Plus" fallback="Plus" className="size-4" />
                 Создать AIRD
               </Button>
             </div>
           </div>
-
-          <HomeQuestions onAll={onQuestions} onOpenAird={onOpenQuestion} />
 
           <div className="flex flex-wrap items-end justify-between gap-3">
             <Tabs<Filter>
@@ -200,7 +234,7 @@ export function HomeView({
             <TextInput value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Поиск AIRD…" className="h-8 w-56" />
           </div>
 
-          <ErrorText>{error}</ErrorText>
+          <ErrorText>{error ?? questionsError}</ErrorText>
 
           {data === null ? (
             <EmptyState icon="Loading">Читаю AIRD-пакеты…</EmptyState>
@@ -221,7 +255,12 @@ export function HomeView({
               ) : null}
             </EmptyState>
           ) : (
-            <AirdList airds={visible} projectName={projectId === ALL ? projectName : null} onOpen={onOpen} />
+            <AirdList
+              airds={visible}
+              projectName={projectId === ALL ? projectName : null}
+              questionsByAird={questionsByAird}
+              onOpen={(id) => (questionsByAird.has(id) ? onOpenQuestion(id) : onOpen(id))}
+            />
           )}
         </div>
       </section>
@@ -252,9 +291,7 @@ export function HomeView({
   );
 }
 
-function QuestionsLink({ onClick }: { onClick: () => void }) {
-  const { questions } = useQuestions(null, false);
-  const open = (questions ?? []).filter((question) => question.status === "open").length;
+function QuestionsLink({ count, onClick }: { count: number; onClick: () => void }) {
   return (
     <button
       type="button"
@@ -263,7 +300,7 @@ function QuestionsLink({ onClick }: { onClick: () => void }) {
     >
       <Icon name="MessageQuestion" fallback="CircleQuestion" className="size-4" />
       Вопросы агентов
-      {open > 0 ? <Pill tone="warn" className="ml-auto">{open}</Pill> : null}
+      {count > 0 ? <Pill tone="warn" className="ml-auto">{count}</Pill> : null}
     </button>
   );
 }
@@ -313,10 +350,12 @@ const AMBER = "#e0a019";
 function AirdList({
   airds,
   projectName,
+  questionsByAird,
   onOpen,
 }: {
   airds: AirdSummary[];
   projectName: Map<string, string> | null;
+  questionsByAird: Map<string, number>;
   onOpen: (id: string) => void;
 }) {
   // Columns follow the list's own width (container queries), not the window:
@@ -324,8 +363,8 @@ function AirdList({
   const columns = cn(
     "grid items-center gap-x-2.5",
     projectName
-      ? "grid-cols-[minmax(0,1fr)_88px] @2xl:grid-cols-[minmax(0,1fr)_88px_150px] @3xl:grid-cols-[minmax(0,1fr)_88px_140px_44px_52px_64px_36px_44px] @5xl:grid-cols-[minmax(0,1fr)_110px_88px_160px_48px_56px_68px_40px_48px_84px]"
-      : "grid-cols-[minmax(0,1fr)_88px] @2xl:grid-cols-[minmax(0,1fr)_88px_150px] @3xl:grid-cols-[minmax(0,1fr)_88px_140px_44px_52px_64px_36px_44px] @5xl:grid-cols-[minmax(0,1fr)_88px_160px_48px_56px_68px_40px_48px_84px]",
+      ? "grid-cols-[minmax(0,1fr)_88px_36px] @2xl:grid-cols-[minmax(0,1fr)_88px_36px_150px] @3xl:grid-cols-[minmax(0,1fr)_88px_62px_140px_44px_52px_64px_36px_44px] @5xl:grid-cols-[minmax(0,1fr)_110px_88px_62px_160px_48px_56px_68px_40px_48px_84px]"
+      : "grid-cols-[minmax(0,1fr)_88px_36px] @2xl:grid-cols-[minmax(0,1fr)_88px_36px_150px] @3xl:grid-cols-[minmax(0,1fr)_88px_62px_140px_44px_52px_64px_36px_44px] @5xl:grid-cols-[minmax(0,1fr)_88px_62px_160px_48px_56px_68px_40px_48px_84px]",
   );
   const cell = "hidden @3xl:block text-right tabular-nums";
   return (
@@ -334,6 +373,10 @@ function AirdList({
         <span>AIRD</span>
         {projectName ? <span className="hidden @5xl:block">Проект</span> : null}
         <span>Статус</span>
+        <span className="flex justify-center" title="Вопросы">
+          <Icon name="MessageQuestion" fallback="CircleQuestion" className="size-3.5 @3xl:hidden" />
+          <span className="sr-only @3xl:not-sr-only">Вопросы</span>
+        </span>
         <span className="hidden @2xl:block">Стадия</span>
         <span className={cell}>WO</span>
         <span className={cell}>Баги</span>
@@ -345,13 +388,18 @@ function AirdList({
       <ul className="divide-y divide-border">
         {airds.map((aird) => {
           const warnGates = aird.gates.failed + aird.gates.blocked;
+          const openQuestions = questionsByAird.get(aird.id) ?? 0;
           return (
             <li key={aird.id}>
               <button
                 type="button"
                 onClick={() => onOpen(aird.id)}
                 title={aird.nextAction ? `Следующее действие: ${aird.nextAction}` : undefined}
-                className={cn(columns, "w-full cursor-pointer px-3 py-2 text-left text-sm transition-colors hover:bg-state-hover")}
+                className={cn(
+                  columns,
+                  "w-full cursor-pointer px-3 py-2 text-left text-sm transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                  openQuestions > 0 ? "bg-[#e0a019]/[0.08] hover:bg-[#e0a019]/[0.14]" : "hover:bg-state-hover",
+                )}
               >
                 <span className="flex min-w-0 items-center gap-2">
                   <Dot tone={statusTone(aird.status)} pulse={aird.threads.running > 0} />
@@ -363,6 +411,16 @@ function AirdList({
                   <Pill tone={statusTone(aird.status)} className="max-w-full truncate">
                     {statusLabel(aird.status)}
                   </Pill>
+                </span>
+                <span className="flex justify-center">
+                  {openQuestions > 0 ? (
+                    <Pill tone="warn" className="px-1.5 tabular-nums" title={`Ждут ответа: ${openQuestions}`}>
+                      <span className="sr-only">Открытых вопросов: </span>
+                      {openQuestions}
+                    </Pill>
+                  ) : (
+                    <span aria-hidden="true" className="text-xs text-muted-foreground">—</span>
+                  )}
                 </span>
                 <span className="hidden min-w-0 items-center gap-2 @2xl:flex">
                   <span className="min-w-0 flex-1 truncate text-xs">
