@@ -3,12 +3,14 @@
 //   /plugins/software-factory/factory                     projects → AIRDs
 //   /plugins/software-factory/factory/aird/<id>[/<tab>]   one AIRD
 //   /plugins/software-factory/factory/agents              agent roles
+//   /plugins/software-factory/factory/git[/<projectId>]   branch tree and checkouts per repository
 import { useEffect, useState } from "react";
 import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { RpcContract } from "./src/contract";
 import { CHANGED, PANEL_PATH } from "./src/ui/data";
 import { AgentsView } from "./src/ui/agents";
 import { DetailView, type DetailTab } from "./src/ui/detail";
+import { GitView } from "./src/ui/git";
 import { HomeView } from "./src/ui/home";
 import { MetricsView } from "./src/ui/metrics";
 import { QuestionsView, ThreadQuestionForm } from "./src/ui/questions";
@@ -41,11 +43,22 @@ function FactoryPage({ subPath }: { subPath: string }) {
     return <MetricsView key={segments[2] ?? "all"} onBack={() => go("")} initialRun={segments[1] === "run" ? (segments[2] ?? null) : null} />;
   }
   if (segments[0] === "agents") return <AgentsView onBack={() => go("")} />;
+  if (segments[0] === "git") {
+    return (
+      <GitView
+        initialProjectId={segments[1] ?? null}
+        onBack={() => go("")}
+        onOpenAird={(id) => go(`aird/${id}`)}
+        onProject={(projectId) => go(`git/${encodeURIComponent(projectId)}`, true)}
+      />
+    );
+  }
   if (segments[0] === "questions") return <QuestionsView onBack={() => go("")} onOpenAird={(id) => go(`aird/${id}/questions`)} />;
   return (
     <HomeView
       onOpen={(id) => go(`aird/${id}`)}
       onAgents={() => go("agents")}
+      onGit={(projectId) => go(projectId ? `git/${encodeURIComponent(projectId)}` : "git")}
       onMetrics={() => go("metrics")}
       onQuestions={() => go("questions")}
       onOpenQuestion={(id) => go(`aird/${id}/questions`)}

@@ -39,15 +39,20 @@ import {
   runtimeFamily,
 } from "./src/agents";
 import { airdCommits, commitDetail, commitsByHash, isGitFolder, packageCommitRefs, workspaceCommits } from "./src/git";
+import { findRepos, groupRepos, projectRepoViews } from "./src/branches";
 import { readEval, readMetrics } from "./src/metrics";
-import { acceptanceBase, acceptanceSuiteRevision, deliveryRevision, ensureAcceptanceWorktree, ensureWorkspaceCheckout, ensureWorktree, gitDirs, gitText, isLinkedWorktree, migrateWorktreeToClone, nestedRepos, pushBranch, refreshAcceptanceWorktree, repoOfPath, withBaselineCheckout, ensureSuiteRepository, expandHome, isWorkspaceBase, parseWorkspaceBase, withWorkspaceBaseline, workspaceBase, workspaceRevision, type WorkspaceRepo } from "./src/worktree";
-import { assessRun, hasSuite, runSuite, selectScenarioScope, type ScenarioResult, type SuiteRun } from "./src/acceptance";
+import { acceptanceBase, acceptanceSuiteRevision, committedDelivery, deliveryRevision, ensureAcceptanceWorktree, ensureWorkspaceCheckout, ensureWorktree, gitDirs, gitText, isLinkedWorktree, migrateWorktreeToClone, nestedRepos, pushBranch, refreshAcceptanceWorktree, repoOfPath, withCommitCheckout, ensureSuiteRepository, expandHome, isWorkspaceBase, parseWorkspaceBase, withWorkspaceCommits, workspaceBase, workspaceRevision, type WorkspaceRepo } from "./src/worktree";
+import { repeatedPreparationFailure, assessRun, G14_KEY, hasSuite, runG14InProject, runSuite, selectScenarioScope, usesG14ProjectEnvironment, type ScenarioResult, type SuiteRun } from "./src/acceptance";
 import { LETTERS, answerSummary, parseTextQuestion, providerQuestion, textAnswer } from "./src/questions";
 import { SECRET_NAME, secretLines, type SecretInfo } from "./src/project-secrets";
 import { briefSections, sectionsMarkdown } from "./src/sections";
 import { SLICE_LIMIT, allowedTargets, appendTransition, historyProblem, readTransitions, setField, sliceDecision, type Transition } from "./src/lifecycle";
 import { inputLines, inputParts, inputsNamedIn, listInputs, removeInput, saveInput, type InputFile, type InputPart } from "./src/inputs";
 import { modelFallback } from "./src/model-fallback";
+import { verificationIdentity, evidenceState } from "./src/evidence-validity";
+import { profileProblem } from "./src/process-policy";
+import { EXECUTION_POLICY, decideExecutionBudget, scopesOverlap, checkpointProblem } from "./src/execution-budget";
+import { usageCollector } from "./src/usage";
 import {
   rpcContract,
   type AgentThread,
@@ -59,6 +64,7 @@ import {
   type QuestionPart,
   type AirdSummary,
   type GateStatus,
+  type GitOverview,
   type ItemLabel,
   type ProjectSummary,
   type ReserveModel,
@@ -343,8 +349,15 @@ export default async function plugin(bb: BbPluginApi) {
     `CREATE TABLE fallback_jobs (request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, root_id TEXT NOT NULL, cycle TEXT NOT NULL, event TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, due_at INTEGER NOT NULL, reason TEXT NOT NULL, target_thread TEXT, from_provider TEXT, from_model TEXT, to_provider TEXT, to_model TEXT, created_at INTEGER NOT NULL)`,
     `CREATE INDEX fallback_jobs_pending ON fallback_jobs(status,due_at)`,
     `ALTER TABLE threads ADD COLUMN budget_signal_at INTEGER`,
+    `CREATE TABLE worker_execution (thread_id TEXT PRIMARY KEY, policy INTEGER NOT NULL DEFAULT 2, warned_at INTEGER, state TEXT NOT NULL DEFAULT 'running', checkpoint TEXT, successor TEXT)`,
   ]);
 
+  const execution = {
+    get: db.prepare<[string], { thread_id: string; policy: number; warned_at: number | null; state: string; checkpoint: string | null; successor: string | null }>(`SELECT * FROM worker_execution WHERE thread_id = ?`),
+    insert: db.prepare(`INSERT OR IGNORE INTO worker_execution(thread_id) VALUES (?)`),
+    warn: db.prepare(`UPDATE worker_execution SET warned_at = ? WHERE thread_id = ?`),
+    checkpoint: db.prepare(`UPDATE worker_execution SET state = 'checkpoint_requested' WHERE thread_id = ?`),
+  };
   const withThreadDefaults = (row: Record<string, unknown>) => ({ refs: null, stage_node: null, task: null, provider: null, model: null, effort: null, ...row });
   const q = {
     airdById: db.prepare<[string], AirdRow>(`SELECT * FROM airds WHERE id = ?`),
@@ -374,7 +387,7 @@ export default async function plugin(bb: BbPluginApi) {
     ),
     markBudgetSignal: db.prepare(`UPDATE threads SET budget_signal_at = ? WHERE thread_id = ?`),
     budgetCandidates: db.prepare<[number], ThreadRow>(
-      `SELECT * FROM threads WHERE kind = 'agent' AND stage = 'delivery' AND budget_signal_at IS NULL AND role IN ('backend-worker', 'frontend-worker', 'worker') AND created_at > ?`,
+      `SELECT * FROM threads WHERE kind = 'agent' AND stage = 'delivery' AND budget_signal_at IS NULL AND role IN ('backend-worker', 'frontend-worker', 'worker') AND (created_at > ? OR thread_id IN (SELECT thread_id FROM worker_execution WHERE state = 'running'))`,
     ),
     continueThread: db.prepare(`UPDATE threads SET task = ?, refs = ?, continuations = coalesce(continuations, 0) + 1 WHERE thread_id = ?`),
     confirmHandoff: db.prepare(`UPDATE handoffs SET confirmed_at = ?, slice_watermark = ? WHERE id = ?`),
@@ -755,31 +768,44 @@ export default async function plugin(bb: BbPluginApi) {
     return new Map(q.labels.all(airdId).map((row) => [row.item_id, row.label as ItemLabel]));
   }
 
-  function gatesFor(pkg: ParsedPackage, airdId: string) {
+  function gatesFor(pkg: ParsedPackage, airdId: string, scope: "package" | "release" = "package") {
     const overrides = new Map(q.gateOverrides.all(airdId).map((row) => [row.gate_id, row]));
     const status = pkg.state?.status ?? "discovery";
+    const released = status === "ready_for_release" || isDoneStatus(status);
+    const wave = pkg.state?.activeWave;
+    const workordersById = new Map(pkg.workorders.map((wo) => [wo.id, wo]));
+    const releaseWorkorders = new Set(
+      wave && wave !== "none" ? pkg.workorders.filter((wo) => wo.wave === wave).map((wo) => wo.id) : [],
+    );
+    for (const id of releaseWorkorders) {
+      for (const dependency of workordersById.get(id)?.dependsOn ?? []) releaseWorkorders.add(dependency);
+    }
     const openBlockers = (pkg.state?.blockers ?? [])
       .filter((blocker) => !blocker.resolved)
       .map((blocker) => blocker.statement)
       .join("\n");
-    return pkg.gates.map((gate) => {
+    return pkg.gates.flatMap((gate) => {
+      const owners = pkg.workorders.filter((wo) => wo.gateIds.includes(gate.id));
+      const appliesToRelease = releaseWorkorders.size === 0 || owners.length === 0 ||
+        owners.some((wo) => releaseWorkorders.has(wo.id) || wo.wave === "none");
+      if (scope === "release" && !appliesToRelease) return [];
       const mentions = pkg.gateMentions.get(gate.id) ?? [];
       const override = overrides.get(gate.id);
-      return {
+      return [{
         id: gate.id,
         title: gate.title,
         criterion: gate.criterion,
         evidence: gate.evidence,
         riskIds: gate.riskIds,
         dodIds: gate.dodIds,
-        workorders: pkg.workorders.filter((wo) => wo.gateIds.includes(gate.id)).map((wo) => wo.id),
+        workorders: owners.map((wo) => wo.id),
         status:
           (override?.status as GateStatus | undefined) ??
-          deriveGateStatus(gate, mentions, pkg.evidenceNames, status, openBlockers),
+          deriveGateStatus(gate, mentions, pkg.evidenceNames, released && appliesToRelease, openBlockers),
         statusSource: override ? ("user" as const) : ("derived" as const),
         note: override?.note ?? null,
         mentions,
-      };
+      }];
     });
   }
 
@@ -840,7 +866,7 @@ export default async function plugin(bb: BbPluginApi) {
       blockersOpen: (state?.blockers ?? []).filter((blocker) => !blocker.resolved).length,
       threads: {
         total: threads.length,
-        running: threads.filter((thread) => RUNNING.has(live.get(thread.thread_id)?.status ?? "")).length,
+        running: threads.filter((thread) => RUNNING.has(live.get(thread.thread_id)?.status ?? "") || hasBackground(thread.thread_id)).length,
       },
       createdAt: entry.record?.created_at ?? null,
     };
@@ -909,10 +935,15 @@ export default async function plugin(bb: BbPluginApi) {
   async function detail(id: string): Promise<AirdDetail> {
     const entry = await findEntry(id);
     const pkg = readPackage(packageDir(entry));
-    const threads = q.threadsByAird.all(entry.id).filter((thread) => fallback.current(thread.thread_id) === thread.thread_id);
+    const allThreads = q.threadsByAird.all(entry.id);
+    const threads = allThreads.filter((thread) => fallback.current(thread.thread_id) === thread.thread_id);
     const live = await liveThreads(threads.map((thread) => thread.thread_id));
-    const tokens = new Map(
-      await Promise.all(threads.map(async (thread) => [thread.thread_id, await tokensOf(thread.thread_id, RUNNING.has(live.get(thread.thread_id)?.status ?? ""))] as const)),
+    const { tokens, summary: usage } = await collectUsage(allThreads, entry.record?.work_folder ?? entry.folder);
+    const activity = new Map(
+      await Promise.all(threads.map(async (thread) => {
+        const status = live.get(thread.thread_id)?.status ?? "";
+        return [thread.thread_id, watchActivity(thread, status) ? await activityOf(thread.thread_id, RUNNING.has(status)) : null] as const;
+      })),
     );
     const summary = summarize(entry, pkg, threads, live);
     const labels = labelsFor(entry.id);
@@ -928,7 +959,13 @@ export default async function plugin(bb: BbPluginApi) {
         kind: thread.kind,
         stage: thread.stage,
         title: info?.title ?? thread.title,
-        status: fallback.isPending(thread.thread_id) ? "pending" : info?.status ?? "deleted",
+        status: fallback.isPending(thread.thread_id)
+          ? "pending"
+          : info?.status === "idle" && (activity.get(thread.thread_id)?.background.size ?? 0) > 0
+            ? "background"
+            : info?.status === "idle" && thread.kind === "orchestrator"
+              ? "waiting"
+              : info?.status ?? "deleted",
         parentThreadId: thread.parent_thread_id ? fallback.current(thread.parent_thread_id) : null,
         createdAt: thread.created_at,
         archived: info ? info.archived : true,
@@ -944,6 +981,8 @@ export default async function plugin(bb: BbPluginApi) {
         sessions: fallback.sessions(thread.thread_id),
         tokens: tokens.get(thread.thread_id) ?? null,
         budgetSignalAt: thread.budget_signal_at ?? null,
+        executionState: execution.get.get(thread.thread_id)?.state ?? null,
+        activity: activityView(activity.get(thread.thread_id) ?? null, RUNNING.has(info?.status ?? "")),
       };
     });
     const hostId = (await listProjects()).find((project) => project.id === entry.projectId)?.hostId ?? null;
@@ -984,7 +1023,13 @@ export default async function plugin(bb: BbPluginApi) {
       deliveryReposReady: reposOf(entry.record).length > 0,
       layout: entry.record && (entry.record.worktree || entry.record.repos) ? await checkLayout(entry.record) : null,
       lifecycle: lifecycleOf(entry.record, pkg.state?.status ?? "", splitFrontmatter(readText(join(packageDir(entry), "STATE.md")) ?? "").data as Record<string, unknown>),
-      session: { ...(await sessionView(entry.id, threads)), tokens: tokensByProvider(threads, tokens), limits: await providerLimits(threads) },
+      efficiency: (() => {
+        const completed = pkg.state?.status === "complete" ? q.stageEvents.all(entry.id).filter(e => e.to_status === "complete").at(-1)?.at ?? null : null;
+        const began = allThreads.length ? Math.min(...allThreads.map(t => t.created_at)) : null;
+        return { outcome: pkg.state?.status === "complete" && completed !== null ? "accepted" as const : pkg.state?.status === "paused" ? "blocked" as const : "in_progress" as const, acceptedAt: completed, calendarMs: began === null ? null : Math.max(0, (completed ?? Date.now()) - began) };
+      })(),
+      session: { ...(await sessionView(entry.id, threads)), tokens: usage, limits: await providerLimits(threads) },
+      now: nowView(agentThreads),
     };
   }
 
@@ -1031,7 +1076,7 @@ export default async function plugin(bb: BbPluginApi) {
       "",
       "## Материалы пользователя",
       "",
-      "Пользователь приложил к задаче файлы — это часть постановки (картинки приложены к этому сообщению):",
+      "Материалы пользователя — часть постановки. Ниже пути; изображения получает роль, которой нужен визуальный анализ:",
       ...inputLines(inputs, pkgRel),
       "",
       stage === "discovery"
@@ -1046,6 +1091,7 @@ export default async function plugin(bb: BbPluginApi) {
     note: string | undefined,
     inputs: InputFile[] = [],
     layout: { root: string; checks: LayoutCheck[] } | null = null,
+    pilotCommand?: string,
   ): string {
     const pkgRel = `${AIRD_DIR}/${record.slug}/`;
     const work = record.work_folder ?? record.folder;
@@ -1083,6 +1129,7 @@ export default async function plugin(bb: BbPluginApi) {
         "",
         `- slug пакета: \`${record.slug}\` → пакет пиши в \`${pkgRel}\` относительно рабочей папки.`,
         ...place,
+        "Для нового пакета: efficiency_policy: 2, risk_flags и profile_reason; lite — локальная обратимая правка без существенного риска, standard — известные границы, deep — security/migration/schema/multi_service/external_unknown. Старый принятый пакет не переклассифицируй. Не создавай роль без конкретного вопроса.",
         "Если STATE.md уже существует, начни с него и .continue-here.md; продолжай с контрольной точки, не повторяй Intake и завершённые фазы.",
         "",
         "## Запрос пользователя",
@@ -1092,10 +1139,12 @@ export default async function plugin(bb: BbPluginApi) {
         ...(note ? ["", "## Дополнительно", "", note] : []),
       ].join("\n");
     }
+    const command = pilotCommand ?? "/aird-delivery-loop";
+    const skill = command.slice(1);
     return [
-      `/aird-delivery-loop ${pkgRel}`,
+      `${command} ${pkgRel}`,
       "",
-      `Запусти AIRD delivery (скилл aird-delivery-loop) по готовому пакету \`${pkgRel}\`.`,
+      `Запусти AIRD delivery (скилл ${skill}) по готовому пакету \`${pkgRel}\`.`,
       ...place,
       "Начни с STATE.md и .continue-here.md, если он есть; продолжай с того места, где остановилась предыдущая сессия.",
       ...materialsSection(inputs, pkgRel, stage),
@@ -1103,7 +1152,11 @@ export default async function plugin(bb: BbPluginApi) {
     ].join("\n");
   }
 
-  async function spawnOrchestrator(input: AirdRow, stage: "discovery" | "delivery", note?: string) {
+  async function deliveryPilotOf(threadId: string, stage: "discovery" | "delivery"): Promise<boolean> {
+    return stage === "delivery" && (await bb.sdk.threads.getPluginMetadata({ threadId })).deliveryPilot === true;
+  }
+
+  async function spawnOrchestrator(input: AirdRow, stage: "discovery" | "delivery", note?: string, deliveryPilot = false) {
     const project = await projectInfo(input.project_id);
     if (!project.hostId) throw new Error("У проекта нет машины (source host)");
     if (!isDirectory(input.folder)) throw new Error(`Папка ${input.folder} не найдена`);
@@ -1126,7 +1179,8 @@ export default async function plugin(bb: BbPluginApi) {
     const inputs = listInputs(packageDir({ folder: record.folder, slug: record.slug, record }));
     // Secret names reach the thread through configure(), which reads this cache.
     await projectSecrets(record.project_id);
-    const first = messageInput(orchestratorPrompt(record, stage, note, inputs, layout), inputParts(inputs, project.hostId));
+    const pilotCommand = deliveryPilot ? (wanted.provider === "codex" ? "$aird-delivery-pilot" : "/aird-delivery-pilot") : undefined;
+    const first = messageInput(orchestratorPrompt(record, stage, note, inputs, layout, pilotCommand), stage === "discovery" && !note ? inputParts(inputs, project.hostId) : []);
     const hostEnvironment = {
       type: "host" as const,
       hostId: project.hostId,
@@ -1141,7 +1195,7 @@ export default async function plugin(bb: BbPluginApi) {
         providerId: wanted.provider,
         ...(runtime.model ? { model: runtime.model } : {}),
         ...(runtime.effort ? { reasoningLevel: runtime.effort } : {}),
-        pluginMetadata: { airdId: record.id, role, kind: "orchestrator", stage, slug: record.slug },
+        pluginMetadata: { airdId: record.id, role, kind: "orchestrator", stage, slug: record.slug, ...(deliveryPilot ? { deliveryPilot: true } : {}) },
       });
     // Every thread of the AIRD shares one bb environment, opened at the layout root.
     let thread;
@@ -1305,7 +1359,13 @@ export default async function plugin(bb: BbPluginApi) {
     return (matches.find((m) => m.isDefault) ?? matches[0])?.id ?? null;
   }
 
-  async function spawnAgent(parentThreadId: string, role: string, task: string, label: string | undefined, workorders: string[] = [], modelRequest?: string) {
+  let spawnQueue = Promise.resolve();
+  function spawnAgent(...args: Parameters<typeof spawnAgentUnlocked>): ReturnType<typeof spawnAgentUnlocked> {
+    const result = spawnQueue.then(() => spawnAgentUnlocked(...args));
+    spawnQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+  async function spawnAgentUnlocked(parentThreadId: string, role: string, task: string, label: string | undefined, workorders: string[] = [], modelRequest?: string, freshReason?: string) {
     if (fallback.current(parentThreadId) !== parentThreadId) throw new Error(`Оркестратор продолжен в @thread:${fallback.current(parentThreadId)}`);
     const parentRow = q.threadById.get(parentThreadId);
     if (!parentRow || parentRow.kind !== "orchestrator") {
@@ -1340,9 +1400,76 @@ export default async function plugin(bb: BbPluginApi) {
         ...(workorders.length === 0 ? (task.slice(0, 4000).match(/\b(WO-\d+[A-Za-z]?|F-\d{2,})\b/gu) ?? []).slice(0, 6) : []),
       ]),
     ];
+    const predecessors: string[] = [];
+    // Fresh context is not permission for two writers. Unknown scopes conflict.
+    if (parentRow.stage === "delivery" && ["backend-worker", "frontend-worker", "worker"].includes(role)) {
+      const pkg = readPackage(packageDir({ folder: record.folder, slug: record.slug, record }));
+      const paths = (ids: string[]) => ids.flatMap(id => pkg.workorders.find(wo => wo.id === id)?.writePaths ?? []);
+      for (const old of q.threadsByAird.all(record.id)) {
+        if (old.kind !== "agent" || !["backend-worker", "frontend-worker", "worker"].includes(old.role) || fallback.current(old.thread_id) !== old.thread_id) continue;
+        const oldExecution = execution.get.get(old.thread_id);
+        if (oldExecution?.successor) continue;
+        if (!scopesOverlap(paths(refs), paths(parseRefs(old.refs)))) continue;
+        if (oldExecution?.state === "transferring") {
+          // Recover a spawn acknowledged by the host but not persisted before a crash.
+          for (let offset = 0; offset < 1000; offset += 100) {
+            const candidates = await bb.sdk.threads.list({ projectId: record.project_id, parentThreadId, includeHidden: true, limit: 100, offset });
+            for (const candidate of candidates) {
+              const meta = await bb.sdk.threads.getPluginMetadata({ threadId: candidate.id });
+              if (meta.airdId !== record.id || !Array.isArray(meta.executionPredecessors) || !meta.executionPredecessors.includes(old.thread_id)) continue;
+              q.insertThread.run(withThreadDefaults({ ...old, thread_id: candidate.id, parent_thread_id: parentThreadId, title: candidate.title ?? old.title, created_at: candidate.createdAt, provider: candidate.providerId, task }));
+              execution.insert.run(candidate.id);
+              for (const predecessor of meta.executionPredecessors) if (typeof predecessor === "string") db.prepare(`UPDATE worker_execution SET state='transferred', successor=? WHERE thread_id=?`).run(candidate.id, predecessor);
+              publishChanged();
+              return { thread: candidate, title: candidate.title ?? old.title, model: old.model, effort: old.effort, provider: candidate.providerId, refs, stageNode: old.stage_node };
+            }
+            if (candidates.length < 100) break;
+          }
+          throw new Error(`Передача @thread:${old.thread_id} имеет неопределённый результат. Преемник ещё не найден; повторный запуск заблокирован, чтобы не создать второго писателя.`);
+        }
+        const live = await bb.sdk.threads.get({ threadId: old.thread_id });
+        if (RUNNING.has(live.status) || awaitingStart(old.thread_id) || fallback.isPending(old.thread_id)) throw new Error(`Область записи занята агентом @thread:${old.thread_id}. Дождись завершения; freshReason не снимает владение файлами.`);
+        if (old.budget_signal_at && parseRefs(old.refs).some(id => refs.includes(id))) {
+          const wo = parseRefs(old.refs).find(id => /^WO-/u.test(id)) ?? "WO";
+          const note = join(packageDir({ folder: record.folder, slug: record.slug, record }), "evidence", `${wo}-progress.md`);
+          if (!existsSync(note) || statSync(note).size > 32_000 || statSync(note).mtimeMs < old.budget_signal_at || readFileSync(note, "utf8").trim().length < 80) throw new Error(`Нужен свежий checkpoint ${note} от завершившегося агента @thread:${old.thread_id}.`);
+          if (!realpathSync(note).startsWith(realpathSync(packageDir({ folder: record.folder, slug: record.slug, record })) + "/")) throw new Error("Checkpoint вне пакета AIRD");
+          if (oldExecution) {
+            const invalid = checkpointProblem(splitFrontmatter(readFileSync(note, "utf8")).data, old.thread_id);
+            if (invalid) throw new Error(`Неполный checkpoint: ${invalid}`);
+            db.prepare(`UPDATE worker_execution SET state = 'checkpoint_ready', checkpoint = ? WHERE thread_id = ?`).run(createHash("sha256").update(readFileSync(note)).digest("hex"), old.thread_id);
+            predecessors.push(old.thread_id);
+          }
+          task += `\n\nПродолжение после @thread:${old.thread_id}: сначала прочитай ${note}; проверь состояние рабочей копии и сохрани незакоммиченные изменения.`;
+        }
+      }
+    }
+    // Catch redundant same-workorder spawns before paying for a new context. The
+    // orchestrator decides scope: a distinct subtask can explicitly start fresh.
+    if (!freshReason && refs.length && ["backend-worker", "frontend-worker", "worker", "debugger"].includes(role)) {
+      const matching = q.threadsByAird.all(record.id).filter((old) => {
+        if (old.kind !== "agent" || old.role !== role || old.budget_signal_at || fallback.current(old.thread_id) !== old.thread_id) return false;
+        if (old.provider !== wanted.provider || old.model !== runtime.model) return false;
+        let previous: string[];
+        try { previous = JSON.parse(old.refs ?? "[]"); } catch { return false; }
+        return previous.length === refs.length && refs.every((ref) => previous.includes(ref));
+      }).sort((a, b) => b.created_at - a.created_at).slice(0, 3);
+      for (const old of matching) {
+        if (awaitingStart(old.thread_id) || fallback.isPending(old.thread_id)) continue;
+        try {
+          const live = await bb.sdk.threads.get({ threadId: old.thread_id });
+          if (RUNNING.has(live.status)) continue;
+          const context = await contextOf(old.thread_id);
+          if (context.used === null || context.used >= CONTINUE_MAX_TOKENS || (context.pct ?? 0) >= CONTINUE_MAX_PCT) continue;
+        } catch { continue; }
+        throw new Error(`Для ${refs.join(", ")} уже есть свободный ${role}: @thread:${old.thread_id}. Если это продолжение той же задачи, вызови sf_continue_agent({ threadId: "${old.thread_id}", task }). Для отдельной подзадачи или чистого контекста повтори sf_spawn_agent с freshReason — конкретной причиной нового треда. Новый агент пока не создан.`);
+      }
+    }
     const pkgDirNow = packageDir({ folder: record.folder, slug: record.slug, record });
     await projectSecrets(record.project_id); // warm the cache configure() reads
     const pkgNow = readPackage(pkgDirNow);
+    const policyIssue = profileProblem(splitFrontmatter(readText(join(pkgDirNow, "STATE.md")) ?? "").data);
+    if (policyIssue) throw new Error(policyIssue);
     const inputs = listInputs(pkgDirNow);
     const attached = inputsNamedIn(task, inputs);
     const waveOfRef = refs.map((id) => pkgNow.workorders.find((wo) => wo.id === id)?.wave).find((wave) => wave && /^W\d+/u.test(wave));
@@ -1361,12 +1488,12 @@ export default async function plugin(bb: BbPluginApi) {
       slug: record.slug,
       folder: acceptance?.acceptance_folder ?? record.work_folder ?? record.folder,
       packagePath: acceptance
-        ? `${packageDir({ folder: record.folder, slug: record.slug, record })}/09-dod.md#Acceptance Scenarios; только названные сценариями разделы 05-api-contracts.md / 02-ui-spec.md (либо 04-trd.md / 06-data-models.md для CLI/данных) и команды запуска из 08-quality-gates.md. workorders/, fix-workorders/, evidence/, отчёты верификации и код delivery не открывай. Набор пиши в acceptance/${record.slug}/ своей рабочей папки. Когда набор закоммичен — вызови sf_register_suite({ runScript: "<абсолютный путь к run.sh>" }): Factory сохранит папку и commit и будет запускать ровно его, на базе волны и на рабочей копии реализации. Без регистрации приёмка не запустится${codeRepos(acceptance).length > 1 ? `. AIRD меняет несколько репозиториев: \`run.sh <target-dir>\` получает корень рабочего пространства, в нём репозитории ${codeRepos(acceptance).map((repo) => `\`${repo.rel}\``).join(", ")} лежат по этим путям; на базе волны Factory подставит копию пространства, где каждый из них стоит на своём базовом коммите` : ""}`
+        ? `${packageDir({ folder: record.folder, slug: record.slug, record })}/09-dod.md#Acceptance Scenarios; только названные сценариями разделы 05-api-contracts.md / 02-ui-spec.md (либо 04-trd.md / 06-data-models.md для CLI/данных) и команды запуска из 08-quality-gates.md. workorders/, fix-workorders/, evidence/, отчёты верификации и код delivery не открывай. Набор пиши в acceptance/${record.slug}/ своей рабочей папки. Если нужны внешний сервис, специальный клиент или БД, добавь рядом preflight.sh: быстрая проверка готовности, ненулевой выход при недоступности, без значений секретов. Когда набор закоммичен — вызови sf_register_suite({ runScript: "<абсолютный путь к run.sh>" }): Factory сохранит папку и commit и будет запускать ровно его, на базе волны и на рабочей копии реализации. После регистрации запусти Red-first в фоне: sf_run_acceptance({ baseline: true, waitSeconds: 0 }). Сообщи оркестратору runId или готовый вердикт. Без регистрации приёмка не запустится${codeRepos(acceptance).length > 1 ? `. AIRD меняет несколько репозиториев: \`run.sh <target-dir>\` получает корень рабочего пространства, в нём репозитории ${codeRepos(acceptance).map((repo) => `\`${repo.rel}\``).join(", ")} лежат по этим путям; на базе волны Factory подставит копию пространства, где каждый из них стоит на своём базовом коммите` : ""}`
         : `${AIRD_DIR}/${record.slug}/`,
       orchestratorThreadId: parentThreadId,
       materials: inputLines(inputs, `${pkgDirNow}/`),
       attachedCount: Math.min(attached.length, inputParts(attached, null).length),
-      actionBudget: parentRow.stage === "delivery" && ["backend-worker", "frontend-worker", "worker"].includes(role) ? WORKER_ACTION_BUDGET : null,
+      actionBudget: parentRow.stage === "delivery" && ["backend-worker", "frontend-worker", "worker"].includes(role) ? EXECUTION_POLICY.stopActions : null,
       sections: parentRow.stage === "delivery" && ["backend-worker", "frontend-worker", "worker"].includes(role)
         ? sectionsMarkdown(briefSections(
             [...new Set(refs.flatMap((id) => pkgNow.workorders.find((wo) => wo.id === id)?.docsToRead ?? []))],
@@ -1398,8 +1525,10 @@ export default async function plugin(bb: BbPluginApi) {
         stage: parentRow.stage,
         slug: record.slug,
         skills: definition?.skills ?? [],
+        executionPredecessors: predecessors,
       },
     };
+    for (const id of predecessors) db.prepare(`UPDATE worker_execution SET state = 'transferring' WHERE thread_id = ?`).run(id);
     let thread;
     let used = runtime;
     try {
@@ -1409,7 +1538,7 @@ export default async function plugin(bb: BbPluginApi) {
         ...(runtime.effort ? { reasoningLevel: runtime.effort } : {}),
       });
     } catch (error) {
-      if (!runtime.model && !runtime.effort) throw error;
+      if (predecessors.length || (!runtime.model && !runtime.effort)) throw error;
       bb.log.warn(`spawn ${role} with ${runtime.model}/${runtime.effort} failed, retrying with defaults: ${String(error)}`);
       thread = await bb.sdk.threads.spawn(base);
       used = { model: null, effort: null };
@@ -1430,6 +1559,9 @@ export default async function plugin(bb: BbPluginApi) {
       stage_node: stageNode,
       task,
     }));
+    if (parentRow.stage === "delivery" && ["backend-worker", "frontend-worker", "worker"].includes(role)) execution.insert.run(thread.id);
+    for (const id of predecessors) db.prepare(`UPDATE worker_execution SET state = 'transferred', successor = ? WHERE thread_id = ?`).run(thread.id, id);
+    resumedAt.set(thread.id, Date.now());
     fallback.remember(q.threadById.get(thread.id)!, base.input ?? [{ type: "text", text: base.prompt!, mentions: [] }], reserveFor("agent", role));
     publishChanged();
     return { thread, title, model: used.model, effort: used.effort, provider: wanted.provider, refs, stageNode };
@@ -1466,6 +1598,7 @@ export default async function plugin(bb: BbPluginApi) {
   const fallback = modelFallback(bb, {
     thread: (id) => q.threadById.get(id),
     reserve: (row) => reserveFor(row.kind, row.kind === "orchestrator" ? row.stage ?? "delivery" : row.role),
+    canResume: (thread) => { if (q.threadById.get(thread.thread_id)?.budget_signal_at) throw new Error("Бюджет исполнителя исчерпан: требуется checkpoint и свежий исполнитель, а не повтор или смена модели."); },
     validate: async (reserve, thread) => {
       await validateReserve(reserve);
       if (reserve.provider === thread.provider && reserve.model === thread.model) throw new Error("Запасная модель совпадает с основной");
@@ -1482,6 +1615,11 @@ export default async function plugin(bb: BbPluginApi) {
       const row = q.threadById.get(source);
       if (!row) throw new Error("Исходный агент не найден");
       q.insertThread.run(withThreadDefaults({ ...row, thread_id: target, provider: runtime.provider, model: runtime.model, effort: runtime.effort, created_at: Date.now() }));
+      const previousExecution = execution.get.get(source);
+      if (previousExecution) {
+        execution.insert.run(target);
+        if (row.budget_signal_at) { q.markBudgetSignal.run(row.budget_signal_at, target); execution.checkpoint.run(target); }
+      }
     },
     starting: (id, newThread) => {
       if (newThread && (finished.has(id) || startedAt.has(id))) return;
@@ -1531,7 +1669,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.events.on("thread.active", ({ thread }) => {
     startedAt.set(thread.id, Date.now());
-    usageCache.delete(thread.id);
+    collectUsage.invalidate(thread.id);
     // The user answered a chat-text question in the thread itself.
     for (const open of q.openTextQuestions.all(thread.id)) q.closeQuestion.run("answered", "ответ в треде", "thread", Date.now(), open.id);
     finished.delete(thread.id);
@@ -1539,7 +1677,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.events.on("thread.idle", ({ thread, lastAssistantText }) => {
     finished.set(thread.id, { status: "idle", text: lastAssistantText ?? null, at: Date.now() });
-    usageCache.delete(thread.id);
+    collectUsage.invalidate(thread.id);
     try {
       captureTextQuestion(thread.id, lastAssistantText ?? null);
     } catch (error) {
@@ -1646,6 +1784,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (!parentRow || parentRow.kind !== "orchestrator") throw new Error("sf_continue_agent доступен только оркестратору AIRD");
     const row = q.threadById.get(threadId);
     if (!row || row.kind !== "agent" || row.aird_id !== parentRow.aird_id) throw new Error(`${threadId} — не агент этого AIRD`);
+    if (row.budget_signal_at) throw new Error(`Агент ${threadId} исчерпал бюджет действий: запусти свежего через sf_spawn_agent с workorder и его evidence/*-progress.md`);
     const record = q.airdById.get(row.aird_id);
     if (!record) throw new Error("AIRD этого треда не найден");
     if (row.role !== "test-author" && row.role !== "reviewer" && record.acceptance_folder && task.includes(record.acceptance_folder)) {
@@ -1664,6 +1803,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (session.slices >= SLICE_LIMIT) throw new Error(`В этой сессии уже ${session.slices} срезов (лимит ${SLICE_LIMIT}): запиши checkpoint и вызови sf_handoff`);
     }
     const context = await contextOf(threadId);
+    if (execution.get.get(threadId)) {
+      const decision = await workerBudget(threadId);
+      if (decision.action === "checkpoint") throw new Error("Бюджет исчерпан: сохрани checkpoint и заверши агента; продолжение в этом контексте запрещено.");
+    }
     if ((context.used ?? 0) >= CONTINUE_MAX_TOKENS || (context.pct ?? 0) >= CONTINUE_MAX_PCT) {
       throw new Error(`Контекст агента уже ${context.used ?? "?"} токенов (${context.pct ?? "?"}%): продолжать дороже, чем начать заново. Запусти свежего через sf_spawn_agent и дай ему пути к результатам этого агента.`);
     }
@@ -1713,7 +1856,7 @@ export default async function plugin(bb: BbPluginApi) {
       .slice(0, 3);
     const found: string[] = [];
     for (const thread of same) {
-      if (awaitingStart(thread.thread_id)) continue;
+      if (thread.budget_signal_at || fallback.current(thread.thread_id) !== thread.thread_id || awaitingStart(thread.thread_id) || fallback.isPending(thread.thread_id)) continue;
       try {
         const live = (await bb.sdk.threads.get({ threadId: thread.thread_id })) as unknown as {
           status: string;
@@ -1733,27 +1876,91 @@ export default async function plugin(bb: BbPluginApi) {
     return found;
   }
 
+  // ------------------------------------------------------------ activity
+  // A thread whose turn ended can still be working: a provider's background
+  // task (a long test run, a wait for other threads) runs on after the turn.
+  // Factory reads it from the thread's events, with the command in flight and
+  // the last thing the agent said, so the page shows that work goes on.
+  interface ThreadActivity {
+    background: Map<string, { description: string; startedAt: number }>;
+    commands: Map<string, { text: string; startedAt: number }>;
+    lastMessage: string | null;
+    lastMessageAt: number | null;
+    lastEventAt: number | null;
+    afterSeq: string | null;
+    checkedAt: number;
+  }
+  const activityCache = new Map<string, ThreadActivity>();
+  const shortCommand = (command: string) =>
+    command.split("\n").map((line) => line.trim()).find((line) => line && !line.startsWith("#"))?.replace(/^cd\s+\S+\s*(&&|;)\s*/u, "").slice(0, 120) ?? "";
+
+  async function activityOf(threadId: string, running: boolean): Promise<ThreadActivity | null> {
+    let state = activityCache.get(threadId);
+    const fresh = state && Date.now() - state.checkedAt < (running || (state.background.size > 0) ? 5_000 : 120_000);
+    if (state && fresh) return state;
+    state ??= { background: new Map(), commands: new Map(), lastMessage: null, lastMessageAt: null, lastEventAt: null, afterSeq: null, checkedAt: 0 };
+    try {
+      for (let page = 0; page < 200; page += 1) {
+        const rows = (await bb.sdk.threads.events.list({
+          threadId,
+          types: ["item/started", "item/completed", "item/backgroundTask/completed", "turn/completed"],
+          order: "asc",
+          limit: String(EVENT_PAGE),
+          ...(state.afterSeq ? { afterSeq: state.afterSeq } : {}),
+        })) as unknown as Array<{ seq: number | string; type: string; createdAt?: number | string; data?: { item?: { id?: string; type?: string; description?: string; taskStatus?: string; command?: string; text?: string } } }>;
+        if (rows.length === 0) break;
+        for (const row of rows) {
+          const at = Number(row.createdAt ?? Date.now());
+          const item = row.data?.item;
+          state.lastEventAt = Math.max(state.lastEventAt ?? 0, at);
+          if (row.type === "turn/completed") { state.commands.clear(); continue; }
+          if (!item?.id) continue;
+          if (row.type === "item/started" && item.type === "backgroundTask" && item.taskStatus === "running") {
+            state.background.set(item.id, { description: item.description ?? "фоновая задача", startedAt: at });
+          } else if (row.type === "item/backgroundTask/completed") {
+            state.background.delete(item.id);
+          } else if (row.type === "item/started" && item.type === "commandExecution") {
+            state.commands.set(item.id, { text: shortCommand(item.command ?? ""), startedAt: at });
+          } else if (row.type === "item/completed" && item.type === "commandExecution") {
+            state.commands.delete(item.id);
+          } else if (row.type === "item/completed" && item.type === "agentMessage" && item.text?.trim()) {
+            state.lastMessage = item.text.trim();
+            state.lastMessageAt = at;
+          }
+        }
+        state.afterSeq = String(rows[rows.length - 1]!.seq);
+        if (rows.length < EVENT_PAGE) break;
+      }
+      state.checkedAt = Date.now();
+      activityCache.set(threadId, state);
+      return state;
+    } catch (error) {
+      bb.log.warn(`activity of ${threadId}: ${String(error).slice(0, 300)}`);
+      return state.checkedAt ? state : null;
+    }
+  }
+
+  /** Whether Factory should read a thread's events for the page: live work, or a recent orchestrator. */
+  function watchActivity(thread: ThreadRow, status: string): boolean {
+    if (RUNNING.has(status)) return true;
+    if (activityCache.get(thread.thread_id)?.background.size) return true;
+    const age = Date.now() - thread.created_at;
+    return thread.kind === "orchestrator" ? age < 72 * 3600_000 : age < 12 * 3600_000;
+  }
+
+  /** Cached only: a thread with a background task counts as working in the AIRD list too. */
+  function hasBackground(threadId: string): boolean {
+    return (activityCache.get(threadId)?.background.size ?? 0) > 0;
+  }
+
   // ------------------------------------------------------------ usage
   // Every step of an agent re-sends its whole context, so its cost grows with
   // the square of how long it runs. Factory shows each agent's tokens and tells
   // a delivery worker when its action budget is spent: it commits what is
   // green and writes what is left, and a fresh worker continues from that note.
-  const usageCache = new Map<string, { tokens: number | null; at: number }>();
-  async function tokensOf(threadId: string, running: boolean): Promise<number | null> {
-    const cached = usageCache.get(threadId);
-    if (cached && (!running || Date.now() - cached.at < 30_000)) return cached.tokens;
-    try {
-      const rows = (await bb.sdk.threads.events.list({ threadId, types: ["thread/tokenUsage/updated"], order: "desc", limit: "1" })) as unknown as Array<{
-        data?: { tokenUsage?: { total?: { totalTokens?: number } } };
-      }>;
-      const total = rows[0]?.data?.tokenUsage?.total?.totalTokens;
-      const tokens = typeof total === "number" ? total : null;
-      usageCache.set(threadId, { tokens, at: Date.now() });
-      return tokens;
-    } catch {
-      return cached?.tokens ?? null;
-    }
-  }
+  /** The bb host returns at most 100 thread events per request. */
+  const EVENT_PAGE = 100;
+  const collectUsage = usageCollector((args) => bb.sdk.threads.events.list(args));
 
   /** The latest limit state each provider reported in this AIRD's recent threads (allowed / warning / blocked). */
   const limitCache = new Map<string, { at: number; value: ProviderLimit | null }>();
@@ -1788,18 +1995,41 @@ export default async function plugin(bb: BbPluginApi) {
     return [...latest.values()].filter((limit) => limit.resetsAt === null || limit.resetsAt > Date.now() || limit.status === "allowed");
   }
 
-  function tokensByProvider(threads: ThreadRow[], tokens: Map<string, number | null>) {
-    const byProvider = new Map<string, number>();
-    let total = 0;
-    for (const thread of threads) {
-      const value = tokens.get(thread.thread_id) ?? 0;
-      total += value;
-      const provider = thread.provider ?? "—";
-      byProvider.set(provider, (byProvider.get(provider) ?? 0) + value);
-    }
+  function activityView(state: ThreadActivity | null, running: boolean) {
+    if (!state) return null;
+    const command = running ? [...state.commands.values()].sort((a, b) => b.startedAt - a.startedAt)[0] ?? null : null;
     return {
-      total,
-      byProvider: [...byProvider].filter(([, value]) => value > 0).map(([provider, value]) => ({ provider, tokens: value })).sort((a, b) => b.tokens - a.tokens),
+      background: [...state.background.values()].sort((a, b) => a.startedAt - b.startedAt),
+      command,
+      lastMessage: state.lastMessage ? state.lastMessage.slice(0, 600) : null,
+      lastMessageAt: state.lastMessageAt,
+      lastEventAt: state.lastEventAt,
+    };
+  }
+
+  /** What is going on right now across the AIRD's threads, newest orchestrator message included. */
+  function nowView(threads: AgentThread[]) {
+    const items: { threadId: string; role: string; title: string; kind: "running" | "background"; text: string; since: number | null }[] = [];
+    for (const thread of threads) {
+      const activity = thread.activity;
+      if (RUNNING.has(thread.status)) {
+        items.push({
+          threadId: thread.threadId, role: thread.role, title: thread.title, kind: "running",
+          text: activity?.command ? `выполняет: ${activity.command.text}` : "работает",
+          since: activity?.command?.startedAt ?? activity?.lastEventAt ?? null,
+        });
+      }
+      for (const task of activity?.background ?? []) {
+        items.push({ threadId: thread.threadId, role: thread.role, title: thread.title, kind: "background", text: task.description, since: task.startedAt });
+      }
+    }
+    const orchestrator = [...threads].filter((thread) => thread.kind === "orchestrator").sort((a, b) => b.createdAt - a.createdAt)[0] ?? null;
+    return {
+      working: items.length > 0,
+      items,
+      orchestrator: orchestrator
+        ? { threadId: orchestrator.threadId, status: orchestrator.status, message: orchestrator.activity?.lastMessage ?? null, at: orchestrator.activity?.lastMessageAt ?? null, lastEventAt: orchestrator.activity?.lastEventAt ?? null }
+        : null,
     };
   }
 
@@ -1807,34 +2037,44 @@ export default async function plugin(bb: BbPluginApi) {
   const actionCounts = new Map<string, { afterSeq: string | null; count: number }>();
   async function actionsOf(threadId: string): Promise<number> {
     const state = actionCounts.get(threadId) ?? { afterSeq: null, count: 0 };
-    for (let page = 0; page < 20; page += 1) {
+    for (let page = 0; page < 200; page += 1) {
       const rows = (await bb.sdk.threads.events.list({
         threadId,
         types: ["item/completed"],
         order: "asc",
-        limit: "500",
+        limit: String(EVENT_PAGE),
         ...(state.afterSeq ? { afterSeq: state.afterSeq } : {}),
       })) as unknown as Array<{ seq: number | string; data?: { item?: { type?: string } } }>;
       if (rows.length === 0) break;
       for (const row of rows) if (ACTION_ITEMS.has(row.data?.item?.type ?? "")) state.count += 1;
       state.afterSeq = String(rows[rows.length - 1]!.seq);
-      if (rows.length < 500) break;
+      if (rows.length < EVENT_PAGE) break;
     }
     actionCounts.set(threadId, state);
     return state.count;
   }
 
-  function budgetSignal(row: ThreadRow, actions: number): string {
+  async function workerBudget(threadId: string) {
+    const live = await bb.sdk.threads.get({ threadId });
+    const usage = (live as any).contextWindowUsage;
+    const captured = usage?.snapshot?.capturedAt;
+    const capturedAt = typeof captured === "number" ? captured : typeof captured === "string" ? Date.parse(captured) : null;
+    return decideExecutionBudget({ actions: await actionsOf(threadId), contextTokens: usage?.usedTokens ?? null, contextWindow: usage?.modelContextWindow ?? null, capturedAt, now: Date.now() });
+  }
+
+  function budgetSignal(row: ThreadRow, actions: number, reason = ""): string {
     const wo = parseRefs(row.refs).find((id) => /^WO-/u.test(id)) ?? "WO";
     return [
       "## Software Factory: бюджет воркера исчерпан",
       "",
-      `Ты сделал ${actions} действий (бюджет ${WORKER_ACTION_BUDGET}). Каждый следующий шаг заново отправляет весь накопленный контекст, поэтому остаток дешевле сделает свежий воркер по короткой записке. Сейчас:`,
+      `Ты сделал ${actions} действий (бюджет ${execution.get.get(row.thread_id) ? EXECUTION_POLICY.stopActions : WORKER_ACTION_BUDGET}). Каждый следующий шаг заново отправляет весь накопленный контекст, поэтому остаток дешевле сделает свежий воркер по короткой записке. Сейчас:`,
       "",
+      ...(reason ? [`Причина checkpoint: ${reason}.`] : []),
       "1. Не начинай новых шагов: доведи текущую правку до компилируемого состояния.",
       "2. Прогони затронутые тесты (вывод — в файл, на экран только хвост).",
-      "3. Закоммить то, что проходит.",
+      "3. Сохрани рабочую копию; коммить только если это разрешено пользователем. Не откатывай незавершённые правки.",
       `4. Запиши в пакете \`evidence/${wo}-progress.md\`: коммит, что сделано, что осталось — шаги с точными файлами и функциями, какие тесты красные и почему. Дизайн не пересказывай: следующий воркер получит воркордер.`,
+      ...(execution.get.get(row.thread_id) ? [`В начале записки добавь YAML frontmatter: checkpoint_source: ${row.thread_id}; checkpoint_revision: текущая ревизия/ревизии; checkpoint_dirty_paths, checkpoint_completed, checkpoint_remaining, checkpoint_checks: YAML-списки. Пустые списки допустимы, но checks должен назвать выполненные команды или явно сказать, что проверки не запускались.`] : []),
       `5. Заверши ответ строкой \`Статус: частично — остаток в evidence/${wo}-progress.md\`.`,
     ].join("\n");
   }
@@ -1849,14 +2089,46 @@ export default async function plugin(bb: BbPluginApi) {
           const status = (await bb.sdk.threads.get({ threadId: row.thread_id })).status;
           if (!RUNNING.has(status)) continue;
           const actions = await actionsOf(row.thread_id);
-          if (actions < WORKER_ACTION_BUDGET) continue;
-          await bb.sdk.threads.send({ threadId: row.thread_id, input: [{ type: "text", text: budgetSignal(row, actions), mentions: [] }], mode: "steer-if-active" });
+          const managed = execution.get.get(row.thread_id);
+          let reason = "";
+          if (managed) {
+            const decision = await workerBudget(row.thread_id);
+            reason = decision.reasons.join(", ");
+            if (decision.action === "continue") continue;
+            if (decision.action === "warn") {
+              if (!managed.warned_at) {
+                await bb.sdk.threads.send({ threadId: row.thread_id, input: [{ type: "text", text: `Factory: бюджет близок (${decision.reasons.join(", ")}). Заверши текущую часть; подготовь краткую записку о результате и остатке.`, mentions: [] }], mode: "steer-if-active" });
+                execution.warn.run(Date.now(), row.thread_id);
+              }
+              continue;
+            }
+          } else if (actions < WORKER_ACTION_BUDGET) continue;
+          await bb.sdk.threads.send({ threadId: row.thread_id, input: [{ type: "text", text: budgetSignal(row, actions, reason), mentions: [] }], mode: "steer-if-active" });
           q.markBudgetSignal.run(Date.now(), row.thread_id);
+          execution.checkpoint.run(row.thread_id);
           bb.log.info(`budget signal sent to ${row.thread_id} after ${actions} actions`);
           publishChanged();
         } catch (error) {
           bb.log.warn(`budget check failed for ${row.thread_id}: ${String(error)}`);
         }
+      }
+      const requested = db.prepare(`SELECT t.* FROM threads t JOIN worker_execution e ON e.thread_id=t.thread_id WHERE e.state='checkpoint_requested'`).all() as ThreadRow[];
+      for (const row of requested) {
+        try {
+          const record = q.airdById.get(row.aird_id);
+          if (!record || !row.budget_signal_at || Date.now() - row.budget_signal_at < 120_000) continue;
+          const wo = parseRefs(row.refs).find(id => /^WO-/u.test(id)) ?? "WO";
+          const dir = packageDir({folder:record.folder,slug:record.slug,record});
+          const note = join(dir, "evidence", `${wo}-progress.md`);
+          if (!existsSync(note) || statSync(note).size > 32_000 || statSync(note).mtimeMs < row.budget_signal_at || !realpathSync(note).startsWith(realpathSync(dir) + "/")) continue;
+          if (checkpointProblem(splitFrontmatter(readFileSync(note,"utf8")).data,row.thread_id)) continue;
+          const live = await bb.sdk.threads.get({threadId:row.thread_id});
+          if (RUNNING.has(live.status)) await bb.sdk.threads.stop({threadId:row.thread_id});
+          const stopped = await bb.sdk.threads.get({threadId:row.thread_id});
+          if (RUNNING.has(stopped.status)) continue;
+          db.prepare(`UPDATE worker_execution SET state='checkpoint_ready', checkpoint=? WHERE thread_id=?`).run(createHash("sha256").update(readFileSync(note)).digest("hex"),row.thread_id);
+          publishChanged();
+        } catch (error) { bb.log.warn(`checkpoint confirmation failed for ${row.thread_id}: ${String(error)}`); }
       }
     } finally {
       budgetCheckRunning = false;
@@ -1877,6 +2149,8 @@ export default async function plugin(bb: BbPluginApi) {
     const state = pkg.state;
     const wave = state?.activeWave ?? null;
     const problems: string[] = [];
+    const policyIssue = profileProblem(splitFrontmatter(readText(statePathOf(row)) ?? "").data);
+    if (policyIssue) problems.push(policyIssue);
     if (to === "in_delivery") {
       if (!wave || wave === "none") problems.push("в STATE.md нет active_wave");
       if (state?.readiness.implementation !== "ready") problems.push(`ready_for_implementation: ${state?.readiness.implementation ?? "—"}, нужно ready`);
@@ -1889,8 +2163,8 @@ export default async function plugin(bb: BbPluginApi) {
       problems.push(`ready_for_runtime_verification: ${state?.readiness.runtime ?? "—"}, нужно ready или not_required`);
     }
     if (to === "ready_for_release") {
-      const notPassed = gatesFor(pkg, row.id).filter((gate) => !/blind acceptance|слеп/iu.test(gate.title) && gate.status !== "passed");
-      if (notPassed.length) problems.push(`гейты не пройдены: ${notPassed.map((gate) => `${gate.id} (${gate.status})`).join(", ")}; неприменимый гейт пользователь отмечает в Software Factory`);
+      const notPassed = gatesFor(pkg, row.id, "release").filter((gate) => !/blind acceptance|слеп/iu.test(gate.title) && gate.status !== "passed");
+      if (notPassed.length) problems.push(`гейты не пройдены: ${notPassed.map((gate) => `${gate.id} (${gate.status})`).join(", ")}`);
       if (pkg.scenarios.length > 0) {
         const view = (await acceptanceView(await findEntry(row.id))).view;
         if (view.gate !== "passed") problems.push(`слепая приёмка: ${view.gate} — нужен прогон sf_run_acceptance с вердиктом pass на текущем коде`);
@@ -2033,7 +2307,8 @@ export default async function plugin(bb: BbPluginApi) {
     const lastSlice = q.lastSliceOf.get(threadId)?.started_at ?? 0;
     if (statSync(continuePath).mtimeMs < lastSlice) throw new Error(".continue-here.md старше последнего среза: обнови checkpoint и вызови снова");
     await syncBranches(row);
-    const thread = await spawnOrchestrator(row, stage, `Передача сессии от @thread:${threadId}: продолжи по STATE.md и .continue-here.md. Счётчик срезов начнётся заново с первым sf_slice_begin в этой сессии.`);
+    const deliveryPilot = await deliveryPilotOf(threadId, stage);
+    const thread = await spawnOrchestrator(row, stage, `Передача сессии от @thread:${threadId}: продолжи по STATE.md и .continue-here.md. Счётчик срезов начнётся заново с первым sf_slice_begin в этой сессии.`, deliveryPilot);
     q.insertHandoff.run(row.id, threadId, thread.id, Date.now());
     publishChanged();
     return thread.id;
@@ -2089,7 +2364,7 @@ export default async function plugin(bb: BbPluginApi) {
   function scenarioScope(pkg: ParsedPackage) {
     const wave = pkg.state?.activeWave ?? null;
     const scope = selectScenarioScope(pkg.scenarios, pkg.workorders, wave);
-    return { ...scope, wave: wave!, hash: createHash("sha256").update(JSON.stringify(scope)).digest("hex") };
+    return { ...scope, wave: wave!, hash: createHash("sha256").update(JSON.stringify(scope)).update(verificationIdentity(pkg.dir, splitFrontmatter(readText(join(pkg.dir,"STATE.md")) ?? "").data)).digest("hex") };
   }
 
   async function prepareAcceptanceWave(id: string): Promise<AirdRow> {
@@ -2141,6 +2416,10 @@ export default async function plugin(bb: BbPluginApi) {
     if (!existsSync(join(wave.suite_dir, "run.sh"))) return `Набор не найден: нет ${join(wave.suite_dir, "run.sh")} (зарегистрирован @${wave.suite_commit.slice(0, 8)})`;
     try {
       const { top, rel } = await suiteRepo(wave.suite_dir);
+      if (existsSync(join(wave.suite_dir, "preflight.sh"))) {
+        const entry = (await gitText(top, ["ls-tree", wave.suite_commit, "--", `${rel}/preflight.sh`])).trim();
+        if (!/^100(?:644|755) blob /u.test(entry)) return "preflight.sh должен быть обычным файлом в зарегистрированном коммите набора";
+      }
       const changed = (await gitText(top, ["diff", "--name-only", wave.suite_commit, "--", rel])).split("\n").filter((line) => line && !/\/results\.json$|^results\.json$/u.test(line));
       const untracked = (await gitText(top, ["ls-files", "--others", "--exclude-standard", "--", rel])).split("\n").filter((line) => line && !/results\.json$/u.test(line));
       if (changed.length || untracked.length) {
@@ -2192,7 +2471,32 @@ export default async function plugin(bb: BbPluginApi) {
     return { runId, done: Promise.resolve(q.runById.get(runId)!) };
   }
 
-  async function startAcceptanceRun(id: string, kind: "baseline" | "wave"): Promise<{ runId: string; done: Promise<AcceptanceRunRow> }> {
+  async function g14ProjectRunner(projectId: string) {
+    const { variables } = await bb.sdk.projects.machineEnvironment({ projectId });
+    if (!variables.some(({ name }) => name === G14_KEY)) {
+      throw new Error(`В проекте BB не настроен ${G14_KEY}`);
+    }
+    const project = await projectInfo(projectId);
+    const hostId = await getPrimaryHostId();
+    if (!hostId || project.hostId !== hostId || !project.rootPath) {
+      throw new Error("Для G-14 нужна среда проекта на хосте Factory");
+    }
+    const environments = await bb.sdk.environments.list({
+      projectId, hostId, status: "ready", path: project.rootPath,
+    });
+    const environment = environments.find((env) =>
+      env.projectId === projectId && env.hostId === hostId && env.status === "ready" && env.path === project.rootPath);
+    if (!environment) throw new Error("Готовая локальная среда проекта для G-14 не найдена");
+    const { resolved } = await bb.sdk.plugins.getSource({ pluginId: bb.pluginId });
+    const root = resolved.startsWith("path:") && resolved.slice("path:".length);
+    if (!root || !isAbsolute(root)) throw new Error("Для G-14 нужен локальный источник плагина Factory");
+    const launcher = join(root, "src", "acceptance.ts");
+    if (!existsSync(launcher)) throw new Error("В локальном источнике Factory не найден запуск G-14");
+    return (dir: string, checkout: string, timeoutMs: number, signal: AbortSignal) =>
+      runG14InProject(bb.sdk.terminals, environment.id, launcher, dir, checkout, timeoutMs, signal);
+  }
+
+  async function startAcceptanceRun(id: string, kind: "baseline" | "wave", retryReason?: string): Promise<{ runId: string; done: Promise<AcceptanceRunRow> }> {
     const active = activeRuns.get(id);
     if (active) {
       if (active.kind !== kind) throw new Error("Дождись текущего прогона перед запуском другого вида проверки");
@@ -2214,28 +2518,37 @@ export default async function plugin(bb: BbPluginApi) {
       scope.hash += `:${wave.suite_commit}`;
       const priorBase = q.runsByAird.all(id).find((run) => run.kind === "baseline" && run.wave === scope.wave && run.scope_hash === scope.hash && run.status !== "running");
       if (kind === "wave" && priorBase?.status !== "passed") throw new Error("Сначала нужна успешная проверка Red-first этой волны (sf_run_acceptance({ baseline: true }))");
-      const targetRevision = kind === "wave" ? await revisionOf(target, wave.base_ref) : wave.base_ref;
+      const candidate = kind === "wave" ? await committedDelivery(target, wave.base_ref) : null;
+      const commits = candidate?.commits ?? (isWorkspaceBase(wave.base_ref) ? parseWorkspaceBase(wave.base_ref) : wave.base_ref);
+      const targetRevision = candidate?.revision ?? wave.base_ref;
+      const recent = q.runsByAird.all(id).filter(run => run.kind === kind && run.wave === scope.wave && run.scope_hash === scope.hash && run.target_revision === targetRevision && run.status !== "running").slice(0,2);
+      if (!retryReason?.trim() && repeatedPreparationFailure(recent)) throw new Error("Два одинаковых сбоя подготовки: автоматический повтор остановлен. Исправь набор или передай retryReason с конкретным изменением окружения; продуктовый код по этому результату не меняй.");
+      if (retryReason) bb.log.info(`acceptance retry ${id}: ${retryReason.slice(0,500)}`);
       const runId = `run_${createHash("sha1").update(`${id}\0${Date.now()}`).digest("hex").slice(0, 12)}`;
       q.insertRun.run(runId, id, kind, Date.now(), scope.wave, scope.hash, targetRevision);
       publishChanged();
-      // Explicit inputs only: the registered suite, the recorded base, the registered implementation copy.
-      const execute = () => kind === "baseline"
-        ? isWorkspaceBase(wave.base_ref)
-          ? withWorkspaceBaseline(target, parseWorkspaceBase(wave.base_ref), (checkout) => runSuite(suiteDirPath, checkout, 30 * 60_000, acceptanceAbort.signal))
-          : withBaselineCheckout(target, wave.base_ref, (checkout) => runSuite(suiteDirPath, checkout, 30 * 60_000, acceptanceAbort.signal))
-        : runSuite(suiteDirPath, target, 30 * 60_000, acceptanceAbort.signal);
+      const runOnCheckout = async (checkout: string) => {
+        const runner = usesG14ProjectEnvironment(row.project_id, row.slug, scope.wave)
+          ? await g14ProjectRunner(row.project_id) : runSuite;
+        const run = await runner(suiteDirPath, checkout, 30 * 60_000, acceptanceAbort.signal);
+        if (candidate && !run.error) {
+          try {
+            if (candidate.revision !== await revisionOf(checkout, wave.base_ref)) run.error = "Проверяемый checkout изменился во время прогона; нужен повтор на исходных коммитах";
+          } catch { run.error = "Не удалось сверить проверяемый checkout после прогона"; }
+        }
+        return run;
+      };
+      const execute = () => typeof commits === "string"
+        ? withCommitCheckout(target, commits, runOnCheckout)
+        : withWorkspaceCommits(target, commits, runOnCheckout);
+      const commitList = candidate ? `\nКоммиты прогона: ${typeof commits === "string" ? commits : Object.entries(commits).map(([repo, commit]) => `${repo} @ ${commit}`).join(", ")}` : "";
       const done = execute().catch((error): SuiteRun => {
         bb.log.warn(`acceptance ${runId}: ${String(error)}`);
         return { results: [], exitCode: null, log: String(error), error: `Не удалось подготовить прогон: ${String(error).slice(0, 300)}` };
-      }).then(async (run) => {
-        if (kind === "wave") {
-          try {
-            if (targetRevision !== await revisionOf(target, wave.base_ref)) run.error = "Код изменился во время прогона; нужна повторная приёмка";
-          } catch { run.error = "Не удалось сверить код после прогона; нужна повторная приёмка"; }
-        }
+      }).then((run) => {
         const verdict = assessRun(run, scope.required, kind, new Set(scope.current.map((s) => s.id)), dirname(suiteDirPath));
-        q.finishRun.run(verdict.status, Date.now(), run.exitCode, JSON.stringify(run.results), run.log,
-          verdict.status === "error" ? verdict.text : null, verdict.text, runId);
+        q.finishRun.run(verdict.status, Date.now(), run.exitCode, JSON.stringify(run.results), commitList ? `${commitList.trimStart()}\n${run.log}` : run.log,
+          verdict.status === "error" ? verdict.text : null, `${verdict.text}${commitList}`, runId);
         activeRuns.delete(id);
         publishChanged();
         return q.runById.get(runId)!;
@@ -2277,6 +2590,7 @@ export default async function plugin(bb: BbPluginApi) {
       pkg,
       view: {
         folder: record?.acceptance_folder ?? null, branch: record?.acceptance_branch ?? null,
+        evidenceState: evidenceState(gate, runs.some(run => run.kind === "wave")),
         wave: scope?.wave ?? null, gate: gate as "untested" | "passed" | "failed" | "blocked",
         baselineVerdict: suiteError ?? lastBase?.verdict ?? null,
         hasSuite: Boolean(registered?.suite_dir),
@@ -2599,6 +2913,7 @@ export default async function plugin(bb: BbPluginApi) {
         .max(20)
         .optional()
         .describe("ID воркордеров/фиксов, над которыми работает агент (WO-03, F-0025). По ним Software Factory показывает, кто сейчас работает над задачей."),
+      freshReason: z.string().trim().min(1).max(500).optional().describe("Почему нужен новый тред, если уже есть небольшой свободный агент той же роли и воркордера: отдельная подзадача, независимая проверка или чистый контекст. Для продолжения той же работы используй sf_continue_agent."),
       model: z
         .string()
         .trim()
@@ -2606,10 +2921,10 @@ export default async function plugin(bb: BbPluginApi) {
         .optional()
         .describe("Модель для этого запуска, если скилл её называет: id модели провайдера или уровень (sonnet, opus, haiku). Выбор пользователя на странице ролей важнее; неизвестное значение игнорируется."),
     }),
-    async execute({ role, task, label, workorders, model: modelRequest }, { threadId }) {
+    async execute({ role, task, label, workorders, model: modelRequest, freshReason }, { threadId }) {
       if (!threadId) return { content: [{ type: "text", text: "Нет threadId вызывающего треда" }], isError: true };
       try {
-        const { thread, title, model, effort, provider } = await spawnAgent(threadId, role, task, label, workorders ?? [], modelRequest);
+        const { thread, title, model, effort, provider } = await spawnAgent(threadId, role, task, label, workorders ?? [], modelRequest, freshReason);
         const ignored = modelRequest && !(model ?? "").toLowerCase().includes(modelRequest.trim().toLowerCase())
           ? ` Запрошенная модель «${modelRequest}» не применена: её нет у провайдера или роль закреплена пользователем.`
           : "";
@@ -2683,6 +2998,10 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     async execute(input, { threadId, signal }) {
       if (!threadId) return { content: [{ type: "text", text: "Нет threadId вызывающего треда" }], isError: true };
+      const caller = q.threadById.get(threadId);
+      if (caller?.kind === "agent" && caller.stage === "delivery") {
+        return { content: [{ type: "text", text: "Передай вопрос оркестратору в отчёте: находка, требуемый файл или решение и что это блокирует. Карточку владельцу формирует оркестратор." }], isError: true };
+      }
       try {
         return await askUser(threadId, input, signal);
       } catch (error) {
@@ -2694,24 +3013,45 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: "sf_run_acceptance",
     description:
-      "Software Factory: прогнать слепую приёмку AIRD (набор test-author из отдельной worktree) и получить вердикты по сценариям — без кода тестов. baseline: true — прогон на коде до изменений (сценарии новой функциональности обязаны упасть).",
-    presentation: { label: { pending: "Гоняю приёмку", completed: "Приёмка прогнана" } },
+      "Software Factory: запустить слепую приёмку AIRD или получить результат существующего прогона по runId. baseline: true — Red-first на зафиксированной базе.",
+    presentation: { label: { pending: "Приёмка", completed: "Статус приёмки" } },
     parameters: z.object({
-      baseline: z.boolean().optional().describe("true — проверка «красного» на базе; по умолчанию прогон по рабочей worktree AIRD"),
-      waitSeconds: z.number().int().min(10).max(1500).optional().describe("Сколько ждать результата (по умолчанию 540); если не успело — вызови снова"),
+      runId: z.string().regex(/^run_[0-9a-f]{12}$/u).optional().describe("ID существующего прогона AIRD. Только ожидание/чтение результата, даже если прогон уже закончился."),
+      baseline: z.boolean().optional().describe("true — проверка «красного» на базе; по умолчанию — прогон на зафиксированных HEAD-коммитах реализации, без незакоммиченных правок"),
+      retryReason: z.string().trim().min(10).max(500).optional().describe("После двух одинаковых ошибок подготовки: что конкретно исправлено в окружении. Не повторяй без новых данных."),
+      waitSeconds: z.number().int().min(0).max(1500).optional().describe("Сколько ждать результата (по умолчанию 540). 0 — вернуть статус сразу. После ожидания передавай runId из ответа."),
     }),
-    async execute({ baseline, waitSeconds }, { threadId }) {
+    async execute({ runId, baseline, waitSeconds, retryReason }, { threadId }) {
       const row = threadId ? q.threadById.get(threadId) : undefined;
       if (!row) return { content: [{ type: "text", text: "sf_run_acceptance доступен только в тредах AIRD" }], isError: true };
       try {
-        const kind = baseline ? "baseline" : "wave";
-        const { runId, done } = await startAcceptanceRun(row.aird_id, kind);
+        let run: { runId: string; done: Promise<AcceptanceRunRow> };
+        if (runId) {
+          if (baseline !== undefined || retryReason !== undefined) throw new Error("Для чтения прогона передавай только runId и waitSeconds");
+          const saved = q.runById.get(runId);
+          if (!saved || saved.aird_id !== row.aird_id) throw new Error("Прогон не найден в этом AIRD");
+          if (row.role === "test-author" && saved.kind !== "baseline") throw new Error("Автору набора доступен только Red-first");
+          const active = activeRuns.get(row.aird_id);
+          if (saved.status === "running" && active?.runId !== runId) throw new Error("Выполнявшийся прогон недоступен");
+          run = { runId, done: saved.status === "running" ? active!.done : Promise.resolve(saved) };
+        } else {
+          if (row.role === "test-author" && !baseline) throw new Error("Автору набора доступен только Red-first");
+          run = await startAcceptanceRun(row.aird_id, baseline ? "baseline" : "wave", retryReason);
+        }
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const finished = await Promise.race([done, new Promise<null>((resolveWait) => {
+        const finished = await Promise.race([run.done, new Promise<null>((resolveWait) => {
           timer = setTimeout(() => resolveWait(null), (waitSeconds ?? 540) * 1000);
         })]).finally(() => { clearTimeout(timer); });
-        if (!finished) return `Приёмка ещё идёт (run ${runId}). Вызови sf_run_acceptance снова, чтобы дождаться результата.`;
-        return { content: [{ type: "text", text: finished.verdict ?? "Гейт Blind acceptance: blocked-no-evidence. Нет сохранённого вердикта." }], isError: finished.status !== "passed" };
+        if (!finished) return `Приёмка ещё идёт (run ${run.runId}). Результат: sf_run_acceptance({ runId: "${run.runId}" }).`;
+        let verdict = finished.verdict ?? "Гейт Blind acceptance: blocked-no-evidence. Нет сохранённого вердикта.";
+        if (finished.kind === "wave" && finished.status === "passed" && finished.wave) {
+          const wave = q.acceptanceWave.get(row.aird_id, finished.wave);
+          const currentRevision = wave?.target_dir ? await revisionOf(wave.target_dir, wave.base_ref).catch(() => null) : null;
+          if (currentRevision !== finished.target_revision) {
+            verdict += "\nРезультат сохранён для коммитов прогона. Для текущего состояния рабочей копии этот результат гейт не закрывает.";
+          }
+        }
+        return { content: [{ type: "text", text: verdict }], isError: finished.status !== "passed" };
       } catch (error) {
         return { content: [{ type: "text", text: `Не удалось прогнать приёмку: ${String(error)}` }], isError: true };
       }
@@ -2841,12 +3181,13 @@ export default async function plugin(bb: BbPluginApi) {
           "- task — полный бриф: агент начинает с чистого контекста и видит только его и файлы.",
           "- model — только если скилл называет модель для этого запуска (`model: sonnet` для механической работы): передай её как есть; иначе не указывай — работает модель роли.",
           "- Независимых агентов запускай пачкой, затем жди всех одним `sf_wait_agents`. Если вернулось «ещё работает» — вызови снова.",
-          "- Следующий шаг прямо продолжает работу уже запущенного агента (та же проба или область, его временный код и выводы нужны дальше) — `sf_continue_agent({ threadId, task })` вместо нового агента: в task — что изменилось и что сделать. Свежий агент через `sf_spawn_agent` — для другой задачи или когда Factory откажет из-за большого контекста агента (от 300 тыс. токенов или 60%).",
+          "- До нового запуска проверь, есть ли небольшой агент для продолжения той же конкретной задачи: `sf_continue_agent({ threadId, task })`, в task — изменения и следующий результат. Совпадения роли недостаточно. Свежий `sf_spawn_agent` — для другой подзадачи, исчерпанного бюджета или большого контекста (от 300 тыс. токенов или 60%). При совпадении воркордера Factory предложит продолжение до создания треда; для отдельной подзадачи укажи freshReason.",
+          "- Реализацию целого связного среза можно делегировать подходящей более дешёвой настроенной модели даже без параллелизма. В брифе — конкретная подзадача, область записи, условие завершения и проверки. Большой воркордер выполняй частями с проверяемым результатом внутри него; после сигнала бюджета свежий воркер получает workorder и evidence/<WO>-progress.md. Оркестратор держит решения, интеграцию и независимые проверки. Не создавай агентов на каждую мелкую правку.",
           "- Пользователь разрешил запуск этих тредов, запуская AIRD из Software Factory: не спрашивай разрешения на каждый.",
           "- Встроенный Agent/Task tool не используй. Его агента Factory не видит: не выбирает ему провайдера и модель (test-author должен уйти на другого провайдера), не учитывает его токены и не показывает его пользователю. Если sf_spawn_agent вернул ошибку — устрани причину или спроси пользователя через sf_ask_user.",
           "",
           "## Слепая приёмка",
-          "Если в 09-dod.md есть строки `Acceptance Scenarios`: на pre-flight волны запусти `sf_spawn_agent({ role: \"test-author\", ... })` с брифом из строк сценариев и названных разделов контракта — он работает в отдельной worktree и не видит реализацию. Ты не открываешь его файлы и не просишь код тестов. Он коммитит набор и регистрирует его через `sf_register_suite` — Factory запоминает папку набора, commit, базу и рабочую копию реализации; пути сам не вычисляй и не передавай. После его отчёта — `sf_run_acceptance({ baseline: true })` (новые сценарии падают или имеют note: pre-existing: <причина>; предыдущие проходят; пропуски и отсутствие результатов блокируют гейт), после интеграции волны — `sf_run_acceptance()`: вернутся только вердикты «ожидалось / получено». Упавший сценарий — дефект кода по умолчанию; оспорить можно только ссылкой на текст пакета через `reviewer`. Набор никогда не запускай сам (run.sh, тест-раннер по acceptance/) и не открывай его файлы: если sf_run_acceptance вернул «набор не выполнился» — запусти test-author с текстом ошибки; если ошибка в окружении плагина — sf_ask_user. Свои unit-тесты этот гейт не закрывают. База каждой волны фиксируется при первом запуске автора до первого среза; текущая active_wave обязательна. Новый автор той же волны использует прежнюю базу. Для механических правок используй роль docs, не general-purpose.",
+          "Если в 09-dod.md есть строки `Acceptance Scenarios`: на pre-flight волны запусти `sf_spawn_agent({ role: \"test-author\", ... })` с брифом из строк сценариев и названных разделов контракта — он работает в отдельной worktree и не видит реализацию. Ты не открываешь его файлы и не просишь код тестов. Он коммитит набор и регистрирует его через `sf_register_suite` — Factory запоминает папку набора, commit, базу и рабочую копию реализации; пути сам не вычисляй и не передавай. Автор запускает Red-first сразу после регистрации, параллельно с реализацией: `sf_run_acceptance({ baseline: true, waitSeconds: 0 })`; результат читай через `sf_run_acceptance({ runId })` (новые сценарии падают или имеют note: pre-existing: <причина>; предыдущие проходят; пропуски и отсутствие результатов блокируют гейт), после интеграции волны — `sf_run_acceptance()`: вернутся только вердикты «ожидалось / получено». Сначала сверь достигнутый шаг, наблюдение и контракт. Общий сбой подготовки верни test-author одной задачей со списком AS. Для неподтверждённого отказа запроси публичное наблюдение. Подтверждённое нарушение передай исполнителю; спор теста с контрактом разбирает reviewer, конфликт требований решает владелец. Невыполненную браузерную проверку передай QA. Перед повторной правкой по тому же симптому получи новое наблюдение. Набор никогда не запускай сам (run.sh, тест-раннер по acceptance/) и не открывай его файлы: если sf_run_acceptance вернул «набор не выполнился» — запусти test-author с текстом ошибки; если ошибка в окружении плагина — sf_ask_user. Свои unit-тесты этот гейт не закрывают. База каждой волны фиксируется при первом запуске автора до первого среза; текущая active_wave обязательна. Новый автор той же волны использует прежнюю базу. Для механических правок используй роль docs, не general-purpose.",
           "",
           ...(secretsText ? [secretsText, "Агентам, которым нужен доступ, называй в брифе имена переменных, не значения.", ""] : []),
           "## Этапы и сессия — операции Factory",
@@ -2855,17 +3196,38 @@ export default async function plugin(bb: BbPluginApi) {
             ? ["- Этапы delivery переводи только `sf_transition({ to })`: in_delivery → implementation_complete → verifying → ready_for_release → complete (или paused). Factory проверит результаты этапа и запишет status и transitions; вручную status не меняй. Отказ перехода — список того, чего не хватает: доделай и вызови снова."]
             : []),
           "",
+          ...(stage === "delivery" ? [
+            "## Проверка исправлений",
+            "Если меняется пользовательское поведение, до общего ревью исполнитель показывает работающий сценарий и прикладывает ссылку на проверку. Используй существующие гейты и отчёт исполнителя.",
+            "Ревьюер может передать команду, независимую проверку и набор сценариев, зафиксированные до исправления. Оркестратор запускает ту же проверку на исправленной ревизии и закрывает находку по двум прогонам, если исходный прогон показал дефект, все нужные сценарии прошли и изменение полностью покрыто проверкой. Для оставшихся вопросов, требующих инженерной оценки, собери одно ограниченное ревью. Обязательные гейты волны сохраняются.",
+            "Если вернулся связанный дефект, перед следующей разрешённой правкой сформулируй общее требование и воспроизведи соседние варианты вместе. Для повтора операций проверь частичный успех и порядок ответов.",
+            "",
+          ] : []),
           "## Вопросы пользователю",
+          ...(stage === "delivery" ? [
+            "Перед назначением исправления сверь пути из находок с границей записи исполнителя. Оркестратор сам добавляет необходимые файлы принятой волны в бриф исправления, проверяя пересечения с другими исполнителями. Пропущенный файл исходного воркордера решается обновлением брифа с перечислением путей. Решение владельца нужно, если исправление меняет согласованный результат, охват волны или требует внешнего разрешения.",
+            "Перед sf_ask_user проверь утверждённый пакет, ответы владельца и доступные наблюдения. Оркестратор сам выбирает исполнителя, способ диагностики и реализацию в согласованных пределах. Задавай вопрос, когда владелец должен выбрать поведение или объём, предоставить недостающий доступ, разрешить действие или принять остаточный риск. При исчерпании лимита остановись до решения.",
+            "В карточке укажи конкретный пример для пользователя, что уже установлено, какую проверку или действие рекомендуешь, её стоимость по имеющимся данным и последствия остановки. Один вопрос на одно решение. Итог delivery: доступное действие, подтверждающая проверка, готовность и оставшийся риск.",
+          ] : []),
           "Каждый вопрос интервью, запрос одобрения или решение по blocker задавай инструментом `sf_ask_user` — по одному вопросу: question, topic, number (сквозной), context, options (2–4 варианта с практическим последствием в detail), recommended + recommendationReason. Не пиши такие вопросы текстом в чат: пользователь отвечает на карточки в инбоксе Software Factory. Ответ вернётся результатом инструмента.",
         ].join("\n"),
       };
     }
     if (meta.kind === "agent") {
       return {
-        tools: meta.role === "test-author" ? ["sf_ask_user", "sf_register_suite"] : ["sf_ask_user"],
+        tools: [
+          ...(meta.stage === "delivery" ? [] : ["sf_ask_user"]),
+          ...(meta.role === "test-author" ? ["sf_register_suite", "sf_run_acceptance"] : []),
+        ],
         skills: [],
         instructions: [
-          "Ты дочерний агент Software Factory. Не запускай другие треды и агентов. Финальный ответ — в формате, который задан в задаче; если формат не задан — короткий отчёт для оркестратора. Если без решения пользователя продолжать нельзя (доступы, необратимое действие), спроси через `sf_ask_user` одним вопросом с вариантами; обычные вопросы оставь оркестратору.",
+          "Ты дочерний агент Software Factory. Не запускай другие треды и агентов. Финальный ответ — в формате задачи или короткий отчёт для оркестратора.",
+          meta.stage === "delivery"
+            ? "Если исправление требует файла за границей брифа, укажи оркестратору ID находки и точный путь. Оркестратор уточнит бриф и распределение файлов. Доступы, нерешённые продуктовые развилки и запросы разрешения передавай оркестратору. Если среда запрашивает обязательное разрешение на действие, следуй её штатному механизму."
+            : "Если без решения пользователя продолжать нельзя, задай один вопрос с вариантами через sf_ask_user. Остальные вопросы передай оркестратору.",
+          meta.stage === "delivery" && meta.role === "reviewer"
+            ? "Для блокирующей находки укажи нарушенное требование, наблюдение и критерий закрытия. Если есть воспроизводимая проверка, приложи команду, зафиксированные до правки входы и ожидания и доказательство падения на нужном утверждении. Сгруппируй сценарии, проверяющие общее требование; укажи, если правка требует независимой инженерной оценки."
+            : "",
           secretsText,
         ].filter(Boolean).join("\n"),
       };
@@ -2979,7 +3341,136 @@ export default async function plugin(bb: BbPluginApi) {
     return result;
   }
 
+  // ------------------------------------------------ branches and checkouts
+  const gitOverviewCache = new Map<string, { at: number; value: Promise<GitOverview> }>();
+
+  /** Repositories of a project folder: the folder's own repository, or the ones nested in it. */
+  async function folderRepos(folder: string): Promise<string[]> {
+    if (!isDirectory(folder)) return [];
+    const nested = findRepos(folder, 3);
+    if (nested.length) return nested;
+    const top = await new Promise<string | null>((done) =>
+      execFile("git", ["-C", folder, "rev-parse", "--show-toplevel"], { timeout: 10_000 }, (error, stdout) => done(error ? null : stdout.trim() || null)),
+    );
+    return top ? [top] : [];
+  }
+
+  async function gitOverview(projectId: string, remotes: boolean, bases: Record<string, string>): Promise<GitOverview> {
+    const started = Date.now();
+    const project = await projectInfo(projectId);
+    const rows = q.airds.all().filter((row) => row.project_id === projectId);
+    const folders = projectFolders(project, rows);
+    const worktreeRoot = expandHome(config.worktreeRoot || "~/.aird-worktrees");
+    const airds = rows.map((row) => {
+      const status = readPackage(packageDir({ folder: row.folder, slug: row.slug, record: row })).state?.status ?? "";
+      return { id: row.id, slug: row.slug, title: row.title || row.slug, done: isDoneStatus(status), archived: row.archived === 1 };
+    });
+    if (!project.local) {
+      return { projectId, folders, worktreeRoot, generatedAt: Date.now(), tookMs: 0, airds, repos: [], error: "Проект на другой машине — git читается только на этой." };
+    }
+    const candidates = [...new Set((await Promise.all(folders.map(folderRepos))).flat())];
+    const extra = isDirectory(worktreeRoot) ? findRepos(worktreeRoot, 6) : [];
+    const views = await projectRepoViews(groupRepos(candidates, extra), { remotes, bases });
+
+    // Which AIRD a working copy belongs to: the deepest AIRD folder that holds it.
+    const realOf = (path: string) => {
+      try {
+        return realpathSync(path);
+      } catch {
+        return resolve(path);
+      }
+    };
+    const inside = (path: string, root: string) => path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`);
+    const airdRoots: { root: string; id: string; slug: string; title: string; role: "work" | "acceptance" }[] = [];
+    for (const row of rows) {
+      const title = row.title || row.slug;
+      const work = [row.worktree, row.work_folder, ...reposOf(row).map((repo) => repo.path)].filter((path): path is string => Boolean(path));
+      for (const root of work) airdRoots.push({ root: realOf(root), id: row.id, slug: row.slug, title, role: "work" });
+      if (row.acceptance_folder) airdRoots.push({ root: realOf(row.acceptance_folder), id: row.id, slug: row.slug, title, role: "acceptance" });
+    }
+    airdRoots.sort((a, b) => b.root.length - a.root.length);
+    const bySlug = new Map(rows.map((row) => [row.slug, row]));
+    const airdOf = (path: string, branch: string | null) => {
+      const hit = airdRoots.find((item) => inside(path, item.root));
+      const fromBranch = (() => {
+        const name = branch?.match(/^aird\/(.+)$/u)?.[1];
+        if (!name) return null;
+        for (let cut = name; cut; cut = cut.includes("-") ? cut.slice(0, cut.lastIndexOf("-")) : "") {
+          const row = bySlug.get(cut);
+          if (row) return { id: row.id, slug: row.slug, title: row.title || row.slug, role: name.endsWith("-acceptance") ? ("acceptance" as const) : ("work" as const) };
+        }
+        return null;
+      })();
+      if (hit) {
+        const role = hit.role === "work" && (branch?.endsWith("-acceptance") || /\/\.acceptance\//u.test(path)) ? "acceptance" : hit.role;
+        return { id: hit.id, slug: hit.slug, title: hit.title, role };
+      }
+      return fromBranch;
+    };
+
+    // bb environments of the project and their live threads. An environment at
+    // a project folder (the whole workspace) says nothing about one repository.
+    const folderSet = new Set(folders.map(realOf));
+    const envThreads: { path: string; threads: { id: string; title: string | null; status: string }[] }[] = [];
+    try {
+      const environments = (await bb.sdk.environments.list({ projectId, status: "ready" })) as Array<{ id: string; path: string | null }>;
+      await Promise.all(
+        environments
+          .filter((env) => env.path && !folderSet.has(realOf(env.path)))
+          .map(async (env) => {
+            const page = (await bb.sdk.threads.list({ environmentId: env.id, archived: false, includeHidden: true, limit: 200 })) as unknown;
+            const list = (Array.isArray(page) ? page : ((page as { threads?: unknown[] }).threads ?? [])) as Array<{ id: string; title: string | null; status: string }>;
+            envThreads.push({ path: realOf(env.path!), threads: list.map((thread) => ({ id: thread.id, title: thread.title, status: thread.status })) });
+          }),
+      );
+    } catch (error) {
+      bb.log.warn(`git_overview: environments ${String(error)}`);
+    }
+
+    const relOf = (path: string) => {
+      const real = realOf(path);
+      for (const folder of folders) {
+        const root = realOf(folder);
+        if (inside(real, root)) return relative(root, real) || basename(real);
+      }
+      return path.replace(homedir(), "~");
+    };
+    const repos = views.map((view) => ({
+      path: view.path,
+      rel: relOf(view.path),
+      tree: view.tree,
+      error: view.error,
+      checkouts: view.checkouts.map((checkout) => {
+        const real = realOf(checkout.path);
+        // A hidden folder inside an environment (the acceptance baseline `.acceptance/base`) is not where its threads work.
+        const threads = envThreads
+          .filter((env) => (inside(real, env.path) && !relative(env.path, real).split("/").some((part) => part.startsWith("."))) || inside(env.path, real))
+          .flatMap((env) => env.threads);
+        const unique = [...new Map(threads.map((thread) => [thread.id, thread])).values()];
+        return {
+          ...checkout,
+          aird: airdOf(real, checkout.branch),
+          threads: unique.slice(0, 20),
+          running: unique.filter((thread) => RUNNING.has(thread.status)).length,
+        };
+      }),
+    }));
+    return { projectId, folders, worktreeRoot, generatedAt: Date.now(), tookMs: Date.now() - started, airds, repos, error: null };
+  }
+
+  function cachedGitOverview(projectId: string, remotes: boolean, bases: Record<string, string>): Promise<GitOverview> {
+    const key = JSON.stringify([projectId, remotes, Object.entries(bases).sort()]);
+    const hit = gitOverviewCache.get(key);
+    if (hit && Date.now() - hit.at < 4_000) return hit.value;
+    const value = gitOverview(projectId, remotes, bases);
+    gitOverviewCache.set(key, { at: Date.now(), value });
+    value.catch(() => gitOverviewCache.delete(key));
+    for (const [other, entry] of gitOverviewCache) if (Date.now() - entry.at > 60_000) gitOverviewCache.delete(other);
+    return value;
+  }
+
   bb.rpc.register(rpcContract, {
+    git_overview: async ({ projectId, remotes, bases }) => cachedGitOverview(projectId, remotes, bases ?? {}),
     running_count: async () => {
       const rows = q.allThreads.all();
       const live = await liveThreads(rows.map((row) => row.thread_id));
@@ -3237,7 +3728,10 @@ export default async function plugin(bb: BbPluginApi) {
         const status = await bb.sdk.threads.get({ threadId: row.thread_id }).then((thread) => thread.status, () => "deleted");
         if (RUNNING.has(status)) throw new Error(`Оркестратор ${stage} этого AIRD уже работает (@thread:${row.thread_id}): продолжи его или останови перед новым запуском`);
       }
-      const thread = await spawnOrchestrator(record, stage, note || undefined);
+      const marker = /^aird-delivery-pilot(?:\r?\n|$)/u;
+      const deliveryPilot = stage === "delivery" && typeof note === "string" && marker.test(note);
+      const extra = deliveryPilot ? note?.replace(marker, "").trim() : note;
+      const thread = await spawnOrchestrator(record, stage, extra || undefined, deliveryPilot);
       return { threadId: thread.id };
     },
     aird_continue: async ({ id, threadId, message }) => {
@@ -3256,7 +3750,9 @@ export default async function plugin(bb: BbPluginApi) {
         if (q.threadsByAird.all(id).some((thread) => thread.kind === "orchestrator" && thread.stage === row.stage && thread.created_at > row.created_at)) {
           throw new Error("Для этого этапа уже создан новый оркестратор; продолжи его сессию");
         }
-        const fresh = await spawnOrchestrator(ensureRecord(entry, null), row.stage ?? "discovery", text);
+        const stage = row.stage ?? "discovery";
+        const deliveryPilot = await deliveryPilotOf(threadId, stage);
+        const fresh = await spawnOrchestrator(ensureRecord(entry, null), stage, text, deliveryPilot);
         q.insertHandoff.run(id, threadId, fresh.id, Date.now());
         return { ok: true };
       }

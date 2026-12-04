@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 import { extractSection } from '../src/sections.ts';
@@ -79,15 +80,25 @@ test('a workspace of several repositories gets blind acceptance; workers get the
       'a=failed; b=failed; code=1',
       '[ "$(cat "$1/front/app/page.tsx")" = implemented ] && a=passed',
       '[ "$(cat "$1/back/api/main.go")" = implemented ] && b=passed',
+      'if [ "$a/$b" = passed/passed ] && [ -e ../../.git/hold-candidate ]; then',
+      '  printf "%s\\n" "$1" > ../../.git/candidate-target',
+      '  attempts=0',
+      '  while [ ! -e ../../.git/release-candidate ] && [ "$attempts" -lt 200 ]; do sleep 0.05; attempts=$((attempts + 1)); done',
+      '  [ -e ../../.git/release-candidate ] || exit 2',
+      '  [ "$(cat "$1/front/app/page.tsx")" = implemented ] || a=failed',
+      '  [ "$(cat "$1/back/api/main.go")" = implemented ] || b=failed',
+      'fi',
+      '[ ! -e ../../.git/alter-candidate ] || printf changed > "$1/front/app/page.tsx"',
       '[ $a = passed ] && [ $b = passed ] && code=0',
       'printf \'[{"id":"AS-01","status":"%s","expected":"page implemented","actual":"x"},{"id":"AS-02","status":"%s","expected":"api implemented","actual":"x"}]\' "$a" "$b" > results.json',
       'exit "$code"', '',
     ].join('\n'));
+    writeFileSync(join(suite, 'preflight.sh'), 'test -f "$1/front/app/page.tsx" && test -f "$1/back/api/main.go"\n');
     execFileSync('git', ['-C', row.acceptance_folder, 'add', '-A']); execFileSync('git', ['-C', row.acceptance_folder, '-c', 'user.email=f@example.invalid', '-c', 'user.name=F', 'commit', '-qm', 'suite']);
     const registered = await call('sf_register_suite', { runScript: join(suite, 'run.sh') }, authorId);
     assert.equal(registered.isError, undefined, text(registered));
 
-    const baseline = await call('sf_run_acceptance', { baseline: true, waitSeconds: 20 });
+    const baseline = await call('sf_run_acceptance', { baseline: true, waitSeconds: 20 }, authorId);
     assert.match(text(baseline), /Red-first: pass/, text(baseline));
     for (const [rel, file] of [['front/app', 'page.tsx'], ['back/api', 'main.go']] as const) {
       const worktrees = execFileSync('git', ['-C', join(overlay, rel), 'worktree', 'list'], { encoding: 'utf8' }).trim().split('\n');
@@ -103,12 +114,66 @@ test('a workspace of several repositories gets blind acceptance; workers get the
     view = await harness.behavior.callRpc('acceptance', { id: 'fixture' });
     assert.equal(view.gate, 'untested', 'a change in any repository invalidates the verdict');
 
+    writeFileSync(join(overlay, 'back', 'api', 'main.go'), 'implemented');
+    const frontend = join(overlay, 'front', 'app');
+    const backend = join(overlay, 'back', 'api');
+    const head = (repoPath: string) => execFileSync('git', ['-C', repoPath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const pinnedFrontend = head(frontend);
+    const pinnedBackend = head(backend);
+    writeFileSync(join(frontend, 'page.tsx'), 'dirty before launch');
+    const barrier = join(row.acceptance_folder, '.git');
+    writeFileSync(join(barrier, 'hold-candidate'), '');
+    const background = await call('sf_run_acceptance', { waitSeconds: 0 });
+    const runId = /\(run (run_[0-9a-f]{12})\)/u.exec(text(background))?.[1];
+    assert.ok(runId, text(background));
+    assert.ok(text(background).includes(`sf_run_acceptance({ runId: "${runId}" })`));
+    assert.match(text(await call('sf_run_acceptance', { runId, waitSeconds: 0 })), /ещё идёт/);
+    const authorLookup = await call('sf_run_acceptance', { runId, waitSeconds: 0 }, authorId);
+    assert.equal(authorLookup.isError, true);
+    assert.match(text(authorLookup), /только Red-first/);
+    const marker = join(barrier, 'candidate-target');
+    for (let attempts = 0; !existsSync(marker) && attempts < 200; attempts++) await delay(25);
+    assert.ok(existsSync(marker), 'committed inputs run even when the delivery tree is dirty');
+    const target = readFileSync(marker, 'utf8').trim();
+    assert.notEqual(target, overlay);
+    assert.equal(head(join(target, 'front', 'app')), pinnedFrontend);
+    assert.equal(head(join(target, 'back', 'api')), pinnedBackend);
+    writeFileSync(join(backend, 'main.go'), 'a new candidate');
+    execFileSync('git', ['-C', backend, 'commit', '-qam', 'next candidate']);
+    writeFileSync(join(barrier, 'release-candidate'), '');
+    const historical = await call('sf_run_acceptance', { runId, waitSeconds: 20 });
+    assert.match(text(historical), /Blind acceptance: pass/, text(historical));
+    assert.ok(text(historical).includes(`front/app @ ${pinnedFrontend}`));
+    assert.ok(text(historical).includes(`back/api @ ${pinnedBackend}`));
+    assert.match(text(historical), /для текущего состояния рабочей копии этот результат гейт не закрывает/iu);
+    const runsBeforeLookup = db.prepare('SELECT COUNT(*) AS n FROM acceptance_runs').get();
+    assert.equal(text(await call('sf_run_acceptance', { runId, waitSeconds: 0 })), text(historical));
+    const unknown = await call('sf_run_acceptance', { runId: 'run_000000000000', waitSeconds: 0 });
+    assert.equal(unknown.isError, true);
+    assert.deepEqual(db.prepare('SELECT COUNT(*) AS n FROM acceptance_runs').get(), runsBeforeLookup);
+    assert.equal(existsSync(target), false, 'candidate checkout is removed after the run');
+    assert.equal(readFileSync(join(frontend, 'page.tsx'), 'utf8'), 'dirty before launch');
+    writeFileSync(join(frontend, 'page.tsx'), 'implemented');
+    view = await harness.behavior.callRpc('acceptance', { id: 'fixture' });
+    assert.equal(view.runs[0].status, 'passed', 'the pinned verdict remains in history');
+    assert.equal(view.gate, 'untested', 'the new backend commit needs its own verdict');
+
+    writeFileSync(join(backend, 'main.go'), 'implemented');
+    execFileSync('git', ['-C', backend, 'commit', '-qam', 'restore fixture behavior']);
+    rmSync(join(barrier, 'hold-candidate'));
+    writeFileSync(join(barrier, 'alter-candidate'), '');
+    const modified = await call('sf_run_acceptance', { waitSeconds: 20 });
+    assert.match(text(modified), /Проверяемый checkout изменился во время прогона/);
+    assert.equal(readFileSync(join(frontend, 'page.tsx'), 'utf8'), 'implemented');
+    view = await harness.behavior.callRpc('acceptance', { id: 'fixture' });
+    assert.equal(view.gate, 'blocked', 'a suite cannot attest a checkout it changes');
+
     // A delivery worker gets its workorder's sections, not the whole document.
     const worker = await call('sf_spawn_agent', { role: 'frontend-worker', task: 'Implement WO-01', workorders: ['WO-01'] });
     assert.equal(worker.isError, undefined, text(worker));
     const brief = JSON.stringify(harness.inspection.sdk.callsTo('threads.spawn').at(-1));
     assert.match(brief, /Разделы пакета из docs_to_read/); assert.match(brief, /GET \/status returns the state/);
     assert.doesNotMatch(brief, /UNRELATED CONTRACT TEXT/);
-    assert.match(brief, /около 100 действий/);
+    assert.match(brief, /около 80 действий/);
   } finally { await harness.lifecycle.dispose(); rmSync(dir, { recursive: true, force: true }); }
 });

@@ -1,6 +1,10 @@
 # Starting From Scratch
 
-Use this reference when the task is a new surface, a broad redesign, or a vague "make it better" request.
+Use this reference when the task is a brand-new product, a surface with no established UI, or a
+broad redesign the user explicitly asked for. If the repository already ships UI, read
+[existing product](existing-product.md) instead: a new screen or a "make it better" request inside
+an existing app is built from its components, tokens, and sibling screens, and the personality
+choices below are already made.
 
 ## Start With The Feature
 

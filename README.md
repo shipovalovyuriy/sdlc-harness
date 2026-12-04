@@ -29,6 +29,23 @@ themselves: files are explicit, auditable, and versioned.
 - Portable regression scenarios live in `evals/`; local session histories and
   process metrics are not part of the bundle.
 
+## December 2026 additions
+
+- `aird-delivery-loop` is restructured into five steps (start the accepted
+  wave, execute and checkpoint, verify the integrated wave, resolve findings,
+  finish); the detail lives in references loaded when a step needs them.
+  `aird-delivery-pilot` remains as a compatibility entry point.
+- `cybersec-assistance` goes beyond one-off reviews: secrets in git history,
+  a wrapper over gitleaks / OSV-Scanner / Semgrep / zizmor, a continuous
+  pipeline design, a GitHub Actions checklist, an attack-scenario catalog,
+  deployed-environment scans, LLM/agent security, and OWASP editions pinned
+  with a verification date.
+- `frontend-design` adds guidance for existing products, data grids, and
+  content volume.
+- Software Factory 0.1.6: execution budget with worker transfer, process
+  policy, evidence validity for gates, a branches-and-checkouts page, and a
+  usage table per model.
+
 ## Why a harness
 
 Code generation is no longer the bottleneck; judgment, verification, and
@@ -156,6 +173,7 @@ Harness skills (`skills/public/`):
 |---|---|
 | `aird-discovery-loop` | The discovery loop described above |
 | `aird-delivery-loop` | The delivery loop described above |
+| `aird-delivery-pilot` | Compatibility entry point that defers to `aird-delivery-loop` |
 | `code-review-standards` | Standards-backed review/implementation guidance, incl. the Build-Less Ladder |
 | `improve-my-code` | Scan → scoped refactor → verify → review loop for existing codebases |
 | `frontend-design` | Feature-first, hierarchy-first frontend design workflow |
@@ -164,7 +182,7 @@ Harness skills (`skills/public/`):
 | `constraint-flow-thinking` | Theory of Constraints / systems-thinking analysis |
 | `usability-tester` | Persona-driven usability testing via computer use |
 | `verify-on-browser` | Browser verification over Chrome DevTools Protocol |
-| `cybersec-assistance` | Repo-grounded threat modeling and security review |
+| `cybersec-assistance` | Threat modeling, security review, scanner wrapper, continuous pipeline and attack-scenario design |
 | `prompt-generator` | Prompt engineering for any target |
 
 Vendored third-party skills at `skills/` top level:

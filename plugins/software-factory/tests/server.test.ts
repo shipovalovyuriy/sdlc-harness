@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import { createFakePluginHost, makePluginAgentConfigurationContext, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin from '../server.ts';
 const text = (r:any) => typeof r==='string' ? r : r.content.filter((c:any)=>c.type==='text').map((c:any)=>c.text).join('\n');
 test('SDK tools, stored runs and acceptance RPC agree about wave scope and missing evidence', async () => {
@@ -15,15 +15,16 @@ test('SDK tools, stored runs and acceptance RPC agree about wave scope and missi
   const pkg=join(repo,'.agent','aird','demo');mkdirSync(join(pkg,'workorders'),{recursive:true});
   writeFileSync(join(pkg,'STATE.md'),'---\nstatus: in_delivery\nactive_wave: W1\n---\n');
   for(const [id,wave,dod] of [['WO-01','W1','DOD-01'],['WO-02','W2','DOD-02']]) {
-    writeFileSync(join(pkg,'workorders',`${id}.md`),`---\nid: ${id}\nkind: implementation\nstatus: ready\nwave: ${wave}\ndod_ids: [${dod}]\n---\n# ${id}\n`);
+    writeFileSync(join(pkg,'workorders',`${id}.md`),`---\nid: ${id}\nkind: implementation\nstatus: ready\nwave: ${wave}\ndod_ids: [${dod}]\ngate_ids: [${wave === 'W1' ? 'G-01' : 'G-07'}]\n---\n# ${id}\n`);
   }
+  writeFileSync(join(pkg,'08-quality-gates.md'),'| Gate | Title | Status |\n|---|---|---|\n| G-01 | Current gate | pass |\n| G-07 | Later gate | pending |\n| G-13 | Blind acceptance | pending |\n');
   writeFileSync(join(pkg,'09-dod.md'),'### Acceptance Scenarios\n\n| ID | DoD | Boundary | Given | When | Then (expected) | Approved |\n|---|---|---|---|---|---|---|\n| AS-01 | DOD-01 | CLI | base | run | implemented | user |\n| AS-02 | DOD-02 | CLI | later | run | later | agent |\n');
   let spawnCount=0;
   const {bb,harness}=createFakePluginHost({ pluginId:'software-factory', settings:{worktreeRoot:join(dir,'worktrees')}, sdk:{
     system:{config:async()=>({primaryHostId:'host-fixture'})},
     projects:{list:async()=>[{id:'project-fixture',name:'Fixture',sources:[{path:repo,hostId:'host-fixture',isDefault:true}]}]},
     providers:{list:async()=>[{id:'claude-code',available:true},{id:'codex',available:true}],models:async()=>({models:[]})},
-    threads:{get:async()=>makeThreadResponse({id:'parent',providerId:'claude-code'}),spawn:async()=>makeThreadResponse({id:`agent-${++spawnCount}`,providerId:'codex'}),list:async()=>[],send:async()=>({})},
+    threads:{get:async()=>makeThreadResponse({id:'parent',providerId:'claude-code'}),getPluginMetadata:async()=>({}),spawn:async()=>makeThreadResponse({id:`agent-${++spawnCount}`,providerId:'codex'}),list:async()=>[],send:async()=>({})},
   } as any });
   try {
     await plugin(bb);const db=bb.storage.database();
@@ -49,7 +50,18 @@ test('SDK tools, stored runs and acceptance RPC agree about wave scope and missi
     writeFileSync(join(repo,'behavior.txt'),'implemented');git('add','behavior.txt');git('commit','-qm','implemented');
     const green=await harness.behavior.callAgentTool('sf_run_acceptance',{waitSeconds:10},{threadId:'parent'});assert.match(text(green),/Blind acceptance: pass/);assert.doesNotMatch(text(green),/AS-02/);
     let view:any=await harness.behavior.callRpc('acceptance',{id:'fixture'});assert.equal(view.gate,'passed');assert.equal(view.scenarios[1].applicable,false);assert.equal(view.scenarios[1].last,null);
-    writeFileSync(join(repo,'behavior.txt'),'changed after verification');view=await harness.behavior.callRpc('acceptance',{id:'fixture'});assert.equal(view.gate,'untested');writeFileSync(join(repo,'behavior.txt'),'implemented');
+    writeFileSync(join(pkg,'STATE.md'),'---\nstatus: verifying\nactive_wave: W1\n---\n');
+    const release=()=>harness.behavior.callAgentTool('sf_transition',{to:'ready_for_release'},{threadId:'parent'});
+    writeFileSync(join(repo,'behavior.txt'),'changed after verification');
+    view=await harness.behavior.callRpc('acceptance',{id:'fixture'});assert.equal(view.gate,'untested');
+    const staleRelease=await release();
+    assert.equal(staleRelease.isError,true);
+    assert.match(text(staleRelease),/слепая приёмка: untested/);
+    assert.doesNotMatch(text(staleRelease),/гейты не пройдены/);
+    writeFileSync(join(repo,'behavior.txt'),'implemented');
+    const acceptedRelease=await release();
+    assert.equal(acceptedRelease.isError,undefined,text(acceptedRelease));
+    writeFileSync(join(pkg,'STATE.md'),'---\nstatus: in_delivery\nactive_wave: W1\n---\n');
     writeFileSync(join(suite,'run.sh'),"printf '[{\"id\":\"AS-01\",\"status\":\"skipped\"}]' > results.json\nexit 1\n");
     const dirty=await harness.behavior.callAgentTool('sf_run_acceptance',{waitSeconds:10},{threadId:'parent'});assert.equal(dirty.isError,true);assert.match(text(dirty),/Набор изменён/);
     commitSuite();
@@ -64,5 +76,55 @@ test('SDK tools, stored runs and acceptance RPC agree about wave scope and missi
     await harness.behavior.callRpc('aird_continue',{id:'fixture',threadId:'parent'});assert.equal(harness.inspection.sdk.callsTo('threads.send').length,1);assert.equal(spawnCount,1);
     writeFileSync(join(pkg,'.continue-here.md'),'---\ncheckpoint_kind: proactive_handoff\n---\n');
     await harness.behavior.callRpc('aird_continue',{id:'fixture',threadId:'parent'});assert.equal(spawnCount,2);assert.equal(harness.inspection.sdk.callsTo('threads.send').length,1);
+    assert.match(JSON.stringify(harness.inspection.sdk.callsTo('threads.spawn').at(-1)), /\/aird-delivery-loop /);
   } finally {await harness.lifecycle.dispose();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('repeatable closure instructions reach delivery orchestrators and reviewers', async () => {
+  const {bb,harness} = createFakePluginHost({ pluginId: 'software-factory' });
+  try {
+    await plugin(bb);
+    const instructions = async (kind: string, stage: string, role: string) => {
+      const context = makePluginAgentConfigurationContext({ pluginMetadata: { kind, stage, role } });
+      return (await harness.behavior.resolveAgentConfiguration(context)).instructions ?? '';
+    };
+    const delivery = await instructions('orchestrator', 'delivery', 'aird-delivery-loop');
+    assert.match(delivery, /Оркестратор запускает ту же проверку/);
+    assert.match(delivery, /Обязательные гейты волны сохраняются/);
+    const reviewer = await instructions('agent', 'delivery', 'reviewer');
+    assert.match(reviewer, /зафиксированные до правки входы и ожидания/);
+    assert.doesNotMatch(await instructions('orchestrator', 'discovery', 'aird-discovery-loop'), /Проверка исправлений/);
+    assert.doesNotMatch(await instructions('agent', 'discovery', 'reviewer'), /зафиксированные до правки/);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+test('delivery workers route file scope questions to the orchestrator', async () => {
+  const {bb,harness} = createFakePluginHost({ pluginId: 'software-factory' });
+  try {
+    await plugin(bb);
+    const db = bb.storage.database();
+    db.prepare("INSERT INTO airds(id,project_id,folder,slug,title,created_at,archived) VALUES ('fixture','project','/tmp','demo','Fixture',0,0)").run();
+    db.prepare("INSERT INTO threads(thread_id,aird_id,role,kind,stage,title,created_at) VALUES ('worker','fixture','backend-worker','agent','delivery','Worker',0)").run();
+
+    const tools = async (kind: string, stage: string, role: string) => {
+      const context = makePluginAgentConfigurationContext({ pluginMetadata: { kind, stage, role } });
+      return (await harness.behavior.resolveAgentConfiguration(context)).tools.map(tool => tool.name);
+    };
+    assert.deepEqual(await tools('agent', 'delivery', 'backend-worker'), []);
+    assert.deepEqual(await tools('agent', 'delivery', 'test-author'), ['sf_run_acceptance', 'sf_register_suite']);
+    assert.ok((await tools('orchestrator', 'delivery', 'aird-delivery-loop')).includes('sf_ask_user'));
+    assert.ok((await tools('agent', 'discovery', 'architect')).includes('sf_ask_user'));
+
+    const response = await harness.behavior.callAgentTool('sf_ask_user', {
+      question: 'Разрешаете добавить store.go в границу записи?',
+      kind: 'approval',
+    }, { threadId: 'worker' });
+    assert.equal(response.isError, true);
+    assert.match(text(response), /Передай вопрос оркестратору/);
+    assert.deepEqual(db.prepare("SELECT id FROM questions").all(), []);
+  } finally {
+    await harness.lifecycle.dispose();
+  }
 });

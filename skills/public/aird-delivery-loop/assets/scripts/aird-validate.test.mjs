@@ -1436,6 +1436,26 @@ wave_outcomes:
     assertResult('independent acceptance is not a workorder gate', run(packageDir), 0, 'must not appear in workorder gate_ids');
   }
 
+  // Strict-YAML frontmatter: Software Factory parses headers with a strict YAML
+  // parser and falls back to defaults on failure, so two shapes that the lenient
+  // parser accepts must fail here (eval `frontmatter-strict-yaml`).
+  {
+    const { packageDir } = makeRepository('strict-yaml-frontmatter', [{ id: 'WO-01' }]);
+    const statePath = join(packageDir, 'STATE.md');
+    const original = readFileSync(statePath, 'utf8');
+    writeFileSync(statePath, original.replace(/^status: (.*)$/m, 'status: $1\nnote_command: "rg -n \\"a\\.b\\""'));
+    assertResult('an invalid escape in a double-quoted STATE value fails', run(packageDir), 1, 'STATE.md:');
+    writeFileSync(statePath, original.replace(/^status: (.*)$/m, "status: $1\nnote_command: 'rg -n \"a\\.b\"'"));
+    assertResult('the same value in single quotes passes', run(packageDir), 0);
+    writeFileSync(statePath, original);
+    const woPath = join(packageDir, 'workorders', 'WO-01.md');
+    const wo = readFileSync(woPath, 'utf8');
+    writeFileSync(woPath, wo.replace(/^impact_radius:.*$/m, 'impact_radius: []\n  - src/extra.go'));
+    assertResult('a list under an inline empty list fails', run(packageDir), 1, 'indented list item under a key that already has an inline value');
+    writeFileSync(woPath, wo);
+    assertResult('the restored workorder passes', run(packageDir), 0);
+  }
+
   console.log(`aird-validate tests: PASS (${cases} cases)`);
 } finally {
   rmSync(root, { recursive: true, force: true });

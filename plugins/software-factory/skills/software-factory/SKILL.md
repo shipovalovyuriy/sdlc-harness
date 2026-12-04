@@ -53,8 +53,11 @@ The author defaults to a different provider, configurable under agent roles.
 Its brief names only scenario rows, the public contracts they cite and service
 start commands; no workorders, implementation evidence, diffs or delivery code.
 
-`sf_run_acceptance({ baseline: true })` executes on a temporary checkout of that
-recorded commit. New scenarios must fail, or stay passed with an explicit
+After registration the author starts `sf_run_acceptance({ baseline: true,
+waitSeconds: 0 })` in parallel with implementation. Continue waiting with
+`sf_run_acceptance({ runId })`. An optional committed `preflight.sh` checks
+runtime prerequisites in the suite's environment before `run.sh`.
+Red-first executes on a temporary checkout of the recorded base. New scenarios must fail, or stay passed with an explicit
 `note: "pre-existing: <reason>"`; prior-wave scenarios must pass. Skipped,
 missing or duplicate results block the gate. A scenario shared by waves first
 belongs to its earliest owning wave and remains a regression check thereafter.
@@ -63,8 +66,12 @@ returns only scenario/expected/actual verdicts. Future-wave scenarios are not
 required yet. Nonzero or interrupted wave runs cannot pass even if results say
 passed. Full logs are available to the user on the acceptance tab only.
 
-Failed scenarios are code defects unless a restricted reviewer rules otherwise
-against the package text. Follow the six-field report format from the task;
+Route by the last reached step, observed public behavior and accepted requirement.
+Group shared preparation failures for the suite author. Request a targeted observation
+when the cause is unclear. Assign a product fix only for an observed contract violation.
+Batch test disputes for the existing restricted reviewer; conflicting requirements go
+to the owner. Assign an outstanding manual/browser check to QA. A repeat fix for
+the same symptom needs new evidence distinguishing the remaining causes. Follow the six-field report format from the task;
 the implementer must not inspect the suite. Keep its branch separate from delivery.
 
 ## Reserve models
@@ -99,3 +106,24 @@ message, do not start other threads, and follow the task report format. If none 
 
 - `bb software-factory list [--json]` — AIRDs by project with status and stage.
 - `bb software-factory show <aird-id|slug> [--json]` — one AIRD in detail.
+
+## Budget and evidence recovery
+
+New delivery workers use policy 2. Respect the injected warning/checkpoint request;
+finish the current bounded part and record the requested checkpoint frontmatter.
+Do not continue an exhausted worker or start a successor while it still owns the scope.
+`freshReason` does not bypass write ownership. An ambiguous transfer is recovered by
+Factory from thread metadata; never substitute a direct BB spawn to bypass it.
+
+Keep product implementation with its scoped worker. Use existing small idle contexts
+for related work and fresh contexts only for a different scope or exhausted budget.
+Preparation-phase acceptance failures are blocked evidence; return the scenario to its
+independent author. Two identical preparation failures stop automatic retries;
+`retryReason` must describe a concrete environment change, not merely "try again".
+
+
+During delivery the orchestrator can close a finding by rerunning an unchanged
+independent check frozen before the fix. Require evidence that it reached the
+relevant assertion and failed on the defective revision and that all required
+cases passed on the exact candidate tree. Apply the delivery skill's scope
+and risk rules, and batch remaining judgment calls into one restricted review.

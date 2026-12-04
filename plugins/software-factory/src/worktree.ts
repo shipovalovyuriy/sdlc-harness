@@ -5,7 +5,7 @@
 // memory, and an uncommitted STATE.md must survive.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { AIRD_DIR, isDirectory } from "./aird";
@@ -88,6 +88,16 @@ function isEmptyDir(path: string): boolean {
   }
 }
 
+async function checkoutClonedBranch(path: string, branch: string, start: string): Promise<void> {
+  const local = await tryGit(path, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`]);
+  if (local) {
+    // clone --no-checkout still creates the source's current branch.
+    await git(path, ["checkout", "--quiet", branch]);
+  } else {
+    await git(path, ["checkout", "--quiet", "-b", branch, start]);
+  }
+}
+
 async function defaultBase(top: string): Promise<string> {
   const remoteHead = (await tryGit(top, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]))?.trim();
   if (remoteHead) return remoteHead;
@@ -149,6 +159,14 @@ export async function ensureWorktree(
   // An AIRD working copy that already exists on the branch is reused as is
   // (a clone, or a legacy worktree that checkLayout reports and migrates).
   if (isDirectory(known) && (await tryGit(known, ["rev-parse", "--abbrev-ref", "HEAD"]))?.trim() === branch) {
+    const index = resolve(known, (await git(known, ["rev-parse", "--git-path", "index"])).trim());
+    if (isDirectory(join(known, ".git")) && !existsSync(index)) {
+      if (readdirSync(known).some((name) => name !== ".git")) {
+        throw new Error(`В клоне ${known} нет индекса Git, но есть рабочие файлы. Factory не будет повторять checkout поверх них.`);
+      }
+      await git(known, ["checkout", "--quiet", branch]);
+      return { worktree: known, workFolder: join(known, rel), branch, base: null, created: true, note: null };
+    }
     return { worktree: known, workFolder: join(known, rel), branch, base: null, created: false, note: null };
   }
   if (!options.path) {
@@ -184,7 +202,7 @@ export async function ensureWorktree(
   // and keeps everything else inside the working copy. Factory pushes the
   // branch back to the user's repository (pushBranch).
   await git(top, ["clone", "--local", "--no-checkout", "--quiet", top, path]);
-  await git(path, ["checkout", "--quiet", "-b", branch, start]);
+  await checkoutClonedBranch(path, branch, start);
 
   // A package that exists only as untracked files in the main checkout would
   // be missing from the worktree; carry it over once.
@@ -256,7 +274,7 @@ export async function migrateWorktreeToClone(path: string, branch: string, artif
   try {
     await git(top, ["worktree", "remove", path]);
     await git(top, ["clone", "--local", "--no-checkout", "--quiet", top, path]);
-    await git(path, ["checkout", "--quiet", "-b", branch, (await git(top, ["rev-parse", `refs/heads/${branch}^{commit}`])).trim()]);
+    await checkoutClonedBranch(path, branch, (await git(top, ["rev-parse", `refs/heads/${branch}^{commit}`])).trim());
   } finally {
     for (const name of keep) if (existsSync(join(stash, name)) && !existsSync(join(path, name))) renameSync(join(stash, name), join(path, name));
     rmSync(stash, { recursive: true, force: true });
@@ -317,13 +335,22 @@ export async function ensureWorkspaceCheckout(
   // with that repository's clone; an untracked one (the common case for a
   // workspace-level `.agent`) is moved here and the old path becomes a link.
   const repos = nestedRepos(workspace);
-  const packageRepo = packageRel ? repoOfPath(packageRel, repos) : null;
-  const tracked = packageRel && packageRepo
-    ? ((await tryGit(join(workspace, packageRepo), ["ls-files", "--", relative(packageRepo, packageRel)])) ?? "").trim() !== ""
+  let storedPackage = packageRel;
+  if (packageRel) {
+    const source = join(workspace, packageRel);
+    if (isLink(source) && isDirectory(source)) {
+      const candidate = relative(realpathSync(workspace), realpathSync(source));
+      if (repoOfPath(candidate, repos)) storedPackage = candidate;
+    }
+  }
+  const packageRepo = storedPackage ? repoOfPath(storedPackage, repos) : null;
+  const tracked = storedPackage && packageRepo
+    ? ((await tryGit(join(workspace, packageRepo), ["ls-files", "--", relative(packageRepo, storedPackage)])) ?? "").trim() !== ""
     : false;
   if (packageRepo && tracked && !wanted.includes(packageRepo)) wanted.push(packageRepo);
+  const packageAlias = tracked && storedPackage !== packageRel ? packageRel : null;
   const ownedPackage = packageRel && !tracked ? packageRel : null;
-  const keepReal = (rel: string) => wanted.includes(rel) || rel === ownedPackage;
+  const keepReal = (rel: string) => wanted.includes(rel) || rel === ownedPackage || rel === packageAlias;
   const populate = (dirRel: string) => {
     const overlayDir = join(folder, dirRel);
     if (isLink(overlayDir)) unlinkSync(overlayDir);
@@ -331,7 +358,7 @@ export async function ensureWorkspaceCheckout(
     for (const name of readdirSync(join(workspace, dirRel))) {
       const rel = dirRel ? `${dirRel}/${name}` : name;
       if (keepReal(rel)) continue;
-      if ([...wanted, ownedPackage].some((target) => target && target.startsWith(`${rel}/`))) {
+      if ([...wanted, ownedPackage, packageAlias].some((target) => target && target.startsWith(`${rel}/`))) {
         populate(rel);
         continue;
       }
@@ -363,12 +390,24 @@ export async function ensureWorkspaceCheckout(
     const branch = `aird/${slug}`;
     const info = await ensureWorktree(main, slug, root, { path, base, copyPackage: false });
     // A tracked package may carry edits the user's checkout has not committed yet.
-    if (info.created && packageRel && rel === packageRepo && isDirectory(join(workspace, packageRel))) {
-      cpSync(join(workspace, packageRel), join(folder, packageRel), { recursive: true });
+    if (info.created && storedPackage && rel === packageRepo && isDirectory(join(workspace, storedPackage))) {
+      cpSync(join(workspace, storedPackage), join(folder, storedPackage), { recursive: true });
     }
     checkouts.push({ rel, main, path, branch, base: info.base, ...(codeTargets.has(rel) ? {} : { package: true }) });
     for (const local of ["node_modules", ".env", ".env.local"]) {
       if (existsSync(join(main, local)) && !existsSync(join(path, local))) missing.push(`${rel}/${local}`);
+    }
+  }
+  if (packageAlias && storedPackage) {
+    const here = join(folder, packageAlias);
+    const target = relative(dirname(here), join(folder, storedPackage));
+    mkdirSync(dirname(here), { recursive: true });
+    if (!isLink(here) || readlinkSync(here) !== target) {
+      if (isLink(here)) unlinkSync(here);
+      // An earlier failed start may have made an empty placeholder here.
+      if (isDirectory(here) && isEmptyDir(here)) rmdirSync(here);
+      if (existsSync(here)) throw new Error(`Путь пакета ${here} уже занят — Factory не заменит его ссылкой.`);
+      symlinkSync(target, here);
     }
   }
   const note = [
@@ -438,10 +477,14 @@ export async function acceptanceSuiteRevision(folder: string, slug: string): Pro
   return (await git(folder, ["rev-parse", "HEAD"])).trim();
 }
 
+function hashCommit(commit: string) {
+  return createHash("sha256").update(`${commit.trim()}\n`);
+}
+
 /** Include uncommitted source, but exclude the AIRD bookkeeping updated by verification. */
 export async function deliveryRevision(folder: string): Promise<string> {
   const top = (await git(folder, ["rev-parse", "--show-toplevel"])).trim();
-  const hash = createHash("sha256").update(await git(top, ["rev-parse", "HEAD"]));
+  const hash = hashCommit(await git(top, ["rev-parse", "HEAD"]));
   hash.update(await git(top, ["diff", "--binary", "HEAD", "--", ".", ":(glob,exclude).agent/aird/**", ":(glob,exclude)**/.agent/aird/**"]));
   const untracked = (await git(top, ["ls-files", "-z", "--others", "--exclude-standard"])).split("\0").filter(Boolean).sort();
   for (const path of untracked) {
@@ -454,16 +497,14 @@ export async function deliveryRevision(folder: string): Promise<string> {
 }
 
 /** Run on the recorded commit even if the delivery branch has advanced meanwhile. */
-export async function withBaselineCheckout<T>(folder: string, base: string, run: (target: string) => Promise<T>): Promise<T> {
+export async function withCommitCheckout<T>(folder: string, commit: string, run: (target: string) => Promise<T>): Promise<T> {
   const top = (await git(folder, ["rev-parse", "--show-toplevel"])).trim();
   const rel = relative(realpathSync(top), realpathSync(folder));
-  const temp = mkdtempSync(join(tmpdir(), "aird-baseline-"));
+  const temp = mkdtempSync(join(tmpdir(), "aird-acceptance-"));
   const checkout = join(temp, "checkout");
   try {
-    await git(top, ["worktree", "add", "--detach", checkout, base]);
-    // A fresh checkout has no installed dependencies, so a suite that runs the
-    // project's own test runner cannot start. Borrow them: the user's main
-    // checkout represents the base best, the AIRD worktree is the fallback.
+    await git(top, ["worktree", "add", "--detach", checkout, commit]);
+    // Borrow installed dependencies from the main checkout or the AIRD worktree.
     const main = parseWorktreeList((await tryGit(top, ["worktree", "list", "--porcelain"])) ?? "")[0]?.worktree ?? top;
     for (const dir of new Set([rel, ""])) {
       for (const name of ["node_modules"]) {
@@ -482,8 +523,7 @@ export async function withBaselineCheckout<T>(folder: string, base: string, run:
 
 // ------------------------------------------------------------ workspace acceptance
 // A workspace of several repositories: the suite lives in a repository of its
-// own, the wave's base is one commit per changed repository, and the baseline
-// run gets a temporary copy of the workspace with each repository at its base.
+// own. Each run gets a temporary workspace with one commit per code repository.
 
 /** A suite repository of its own, outside the delivery workspace. */
 export async function ensureSuiteRepository(path: string, branch: string): Promise<void> {
@@ -515,18 +555,38 @@ export async function workspaceBase(repos: { rel: string; path: string }[]): Pro
   return base;
 }
 
-/** One identity for the implementation across all changed repositories. */
-export async function workspaceRevision(root: string, base: WorkspaceBase): Promise<string> {
+function workspaceIdentity(revisions: Record<string, string>): string {
   const hash = createHash("sha256");
-  for (const rel of Object.keys(base).sort()) hash.update(rel).update("\0").update(await deliveryRevision(join(root, rel))).update("\0");
+  for (const rel of Object.keys(revisions).sort()) hash.update(rel).update("\0").update(revisions[rel]!).update("\0");
   return hash.digest("hex");
 }
 
-/** Run against a temporary copy of the workspace where each changed repository is at its base commit. */
-export async function withWorkspaceBaseline<T>(root: string, base: WorkspaceBase, run: (target: string) => Promise<T>): Promise<T> {
-  const temp = mkdtempSync(join(tmpdir(), "aird-baseline-ws-"));
+/** One identity for the implementation across all changed repositories. */
+export async function workspaceRevision(root: string, base: WorkspaceBase): Promise<string> {
+  const revisions: Record<string, string> = Object.create(null);
+  for (const rel of Object.keys(base)) revisions[rel] = await deliveryRevision(join(root, rel));
+  return workspaceIdentity(revisions);
+}
+
+/** Capture HEADs without incorporating uncommitted changes. Use the same identity as a clean delivery checkout. */
+export async function committedDelivery(root: string, base: string): Promise<{ commits: string | WorkspaceBase; revision: string }> {
+  const head = async (dir: string) => (await git(dir, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+  const cleanRevision = (commit: string) => hashCommit(commit).digest("hex");
+  if (!isWorkspaceBase(base)) {
+    const commit = await head(root);
+    return { commits: commit, revision: cleanRevision(commit) };
+  }
+  const rels = Object.keys(parseWorkspaceBase(base)).sort();
+  const commits = Object.fromEntries(await Promise.all(rels.map(async (rel) => [rel, await head(join(root, rel))] as const)));
+  const revisions = Object.fromEntries(rels.map((rel) => [rel, cleanRevision(commits[rel]!)]));
+  return { commits, revision: workspaceIdentity(revisions) };
+}
+
+/** Run against a temporary workspace where each code repository is at its recorded commit. */
+export async function withWorkspaceCommits<T>(root: string, commits: WorkspaceBase, run: (target: string) => Promise<T>): Promise<T> {
+  const temp = mkdtempSync(join(tmpdir(), "aird-acceptance-ws-"));
   const checkout = join(temp, "workspace");
-  const rels = Object.keys(base);
+  const rels = Object.keys(commits);
   const created: { repo: string; path: string }[] = [];
   // Mirror the directories on the way to each repository; everything else is a link to the workspace.
   const mirror = (rel: string) => {
@@ -546,7 +606,7 @@ export async function withWorkspaceBaseline<T>(root: string, base: WorkspaceBase
       const repo = join(root, rel);
       const path = join(checkout, rel);
       mkdirSync(dirname(path), { recursive: true });
-      await git(repo, ["worktree", "add", "--detach", path, base[rel]!]);
+      await git(repo, ["worktree", "add", "--detach", path, commits[rel]!]);
       created.push({ repo, path });
       const modules = join(repo, "node_modules");
       if (!existsSync(join(path, "node_modules")) && isDirectory(modules)) symlinkSync(modules, join(path, "node_modules"));

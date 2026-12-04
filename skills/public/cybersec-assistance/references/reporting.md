@@ -11,7 +11,8 @@
 - Reproduction steps (safe, minimal)
 - Remediation (specific changes + defense-in-depth)
 - Verification (how to confirm the fix)
-- References (CWE, vendor advisory, OWASP, etc.)
+- References (CWE, vendor advisory, OWASP category with its edition, e.g. `A01:2025`, `API1:2023`; editions in `references/owasp-mapping.md`)
+- Fingerprint (stable id for tracking the finding across runs; `scripts/scanner_run.py` emits one)
 
 ## Severity (Pragmatic)
 
@@ -27,6 +28,13 @@ Use a consistent rubric; document assumptions.
 
 - Never include live credentials, tokens, private keys, or full PII.
 - Redact to `abcd…wxyz` form; keep only what’s needed for uniqueness.
+
+## Tracking Findings Over Time
+
+- One issue per fingerprint, labelled `security`; update it on later runs instead of opening a duplicate, close it when the finding disappears.
+- No secret values, tokens, or full PII in issue bodies. For a public repository, keep exploitable detail out of public issues.
+- Suppressions carry a reason, an owner, and an expiry date.
+- Fix deadlines by severity and the merge-blocking policy are in `references/pipeline.md`.
 
 ## Deliverables
 

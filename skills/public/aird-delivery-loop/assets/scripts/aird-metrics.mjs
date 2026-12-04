@@ -261,9 +261,15 @@ if (kind === 'discovery') {
   if (record.decisions?.unconfirmed > 0) signals.push('⚠ decisions.unconfirmed > 0');
   if (record.discovery_iterations >= 2) signals.push('discovery_iterations >= 2');
   if (record.scoped_corrections >= 1) signals.push('scoped_corrections >= 1');
-  const ratio = record.review?.findings_total / Math.max(record.workorders_total ?? 0, 1);
-  const historyMedian = median(comparable.map((entry) => (entry.review?.findings_total ?? NaN) / Math.max(entry.workorders_total ?? 0, 1)));
-  if (historyMedian !== null && ratio > historyMedian * 1.5) signals.push(`review findings per workorder ${ratio.toFixed(2)} exceeds history median ${historyMedian.toFixed(2)} by >50%`);
+  // Findings per workorder is noise below MIN_RATIO_WORKORDERS: 7 findings on 2
+  // workorders read as 3.5. Small packages neither fire nor shape the median.
+  const MIN_RATIO_WORKORDERS = 5;
+  const ratioEligible = (entry) => (entry.workorders_total ?? 0) >= MIN_RATIO_WORKORDERS && Number.isFinite(entry.review?.findings_total);
+  if (ratioEligible(record)) {
+    const ratio = record.review.findings_total / record.workorders_total;
+    const historyMedian = median(comparable.filter(ratioEligible).map((entry) => entry.review.findings_total / entry.workorders_total));
+    if (historyMedian !== null && ratio > historyMedian * 1.5) signals.push(`review findings per workorder ${ratio.toFixed(2)} exceeds history median ${historyMedian.toFixed(2)} by >50%`);
+  }
 } else {
   const defects = record.discovery_defects ?? {};
   if (Object.values(defects).some((value) => Number.isFinite(value) && value > 0)) signals.push('⚠ discovery_defects > 0 (route the proposal at the discovery skill)');

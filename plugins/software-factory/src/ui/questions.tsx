@@ -400,14 +400,12 @@ export function QuestionsInbox({
   onOpenAird,
   onOpenSession,
   showAird,
-  limit,
   emptyHint,
 }: {
   airdId: string | null;
   onOpenAird?: (airdId: string) => void;
   onOpenSession?: (threadId: string) => void;
   showAird: boolean;
-  limit?: number;
   emptyHint?: ReactNode;
 }) {
   const rpc = useFactoryRpc();
@@ -417,7 +415,6 @@ export function QuestionsInbox({
   const open = useMemo(() => (questions ?? []).filter((q) => q.status === "open"), [questions]);
   const history = useMemo(() => (questions ?? []).filter((q) => q.status !== "open"), [questions]);
   const list = filter === "open" ? open : history;
-  const shown = limit ? list.slice(0, limit) : list;
 
   const answer = (question: Question) => async (answers: Answers) => {
     await rpc.call("question_answer", { id: question.id, answers });
@@ -434,26 +431,22 @@ export function QuestionsInbox({
 
   return (
     <div className="space-y-3">
-      {limit === undefined ? (
-        <Segmented<InboxFilter>
-          value={filter}
-          onChange={setFilter}
-          items={[
-            { value: "open", label: `Ждут ответа · ${open.length}`, tone: open.length > 0 ? "warn" : undefined },
-            { value: "history", label: `История решений · ${history.length}` },
-          ]}
-        />
-      ) : null}
+      <Segmented<InboxFilter>
+        value={filter}
+        onChange={setFilter}
+        items={[
+          { value: "open", label: `Ждут ответа · ${open.length}`, tone: open.length > 0 ? "warn" : undefined },
+          { value: "history", label: `История решений · ${history.length}` },
+        ]}
+      />
       <ErrorText>{error}</ErrorText>
       {questions === null ? (
         <EmptyState icon="Loading">Собираю вопросы…</EmptyState>
-      ) : shown.length === 0 ? (
-        limit !== undefined ? null : (
-          <EmptyState icon="CircleCheck">{filter === "open" ? (emptyHint ?? "Агенты ничего не ждут от тебя.") : "Решений пока нет."}</EmptyState>
-        )
+      ) : list.length === 0 ? (
+        <EmptyState icon="CircleCheck">{filter === "open" ? (emptyHint ?? "Агенты ничего не ждут от тебя.") : "Решений пока нет."}</EmptyState>
       ) : (
         <div className="space-y-3">
-          {shown.map((question) => (
+          {list.map((question) => (
             <QuestionCard
               key={question.id}
               question={question}
@@ -465,7 +458,6 @@ export function QuestionsInbox({
               onOpenSession={() => (onOpenSession ? onOpenSession(question.threadId) : navigate.toThread(question.threadId, { split: true }))}
             />
           ))}
-          {limit !== undefined && list.length > limit ? <p className="text-xs text-muted-foreground">И ещё {list.length - limit}…</p> : null}
         </div>
       )}
     </div>
@@ -503,26 +495,6 @@ export function ThreadQuestionForm({ interaction, submit, cancel }: PluginPendin
 }
 
 // ------------------------------------------------------- page and panels
-
-/** On the home page: what agents wait on, before anything else. */
-export function HomeQuestions({ onAll, onOpenAird }: { onAll: () => void; onOpenAird: (id: string) => void }) {
-  const { questions } = useQuestions(null, false);
-  const open = (questions ?? []).filter((question) => question.status === "open");
-  if (open.length === 0) return null;
-  return (
-    <section className="space-y-3 rounded-xl border p-4" style={{ borderColor: `${TONE_COLORS.warn}66`, backgroundColor: `${TONE_COLORS.warn}0a` }}>
-      <div className="flex flex-wrap items-center gap-2">
-        <Icon name="MessageQuestion" fallback="CircleQuestion" className="size-4" style={{ color: TONE_COLORS.warn }} />
-        <h3 className="text-sm font-semibold">Агенты ждут твоего ответа</h3>
-        <Pill tone="warn">{open.length}</Pill>
-        <button type="button" onClick={onAll} className="ml-auto cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-          Все вопросы →
-        </button>
-      </div>
-      <QuestionsInbox airdId={null} showAird limit={2} onOpenAird={onOpenAird} />
-    </section>
-  );
-}
 
 export function QuestionsView({ onBack, onOpenAird }: { onBack: () => void; onOpenAird: (id: string) => void }) {
   return (

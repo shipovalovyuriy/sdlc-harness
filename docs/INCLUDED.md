@@ -41,7 +41,8 @@ verification, review/QA, optional commit.
 - `usability-tester` — persona-driven usability testing via computer use.
 - `verify-on-browser` — browser verification over Chrome DevTools Protocol;
   loaded by `qa` for UI gates.
-- `cybersec-assistance` — repo-grounded threat modeling and security review.
+- `cybersec-assistance` — repo-grounded threat modeling and security review; secrets in git history, a wrapper over gitleaks / OSV-Scanner / Semgrep / zizmor, continuous pipeline and attack-scenario design, CI/CD, deployed-environment, and LLM/agent checklists.
+- `aird-delivery-pilot` — compatibility entry point that defers to `aird-delivery-loop`.
 - `prompt-generator` — prompt engineering for any target.
 
 Vendored third-party skills live at the `skills/` top level:

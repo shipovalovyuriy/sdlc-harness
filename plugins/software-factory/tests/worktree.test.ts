@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { acceptanceBase, acceptanceSuiteRevision, deliveryRevision, ensureAcceptanceWorktree, refreshAcceptanceWorktree, withBaselineCheckout } from '../src/worktree.ts';
+import { acceptanceBase, acceptanceSuiteRevision, deliveryRevision, ensureAcceptanceWorktree, refreshAcceptanceWorktree, withCommitCheckout } from '../src/worktree.ts';
 test('wave baselines are immutable and wave two includes wave one, preserving the independent suite', async () => {
   const dir=mkdtempSync(join(tmpdir(),'sf-git-'));const repo=join(dir,'repo');mkdirSync(repo);
   const git=(...args:string[])=>execFileSync('git',['-C',repo,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
@@ -23,15 +23,15 @@ test('wave baselines are immutable and wave two includes wave one, preserving th
     writeFileSync(join(author,'acceptance','demo','results.json'),'[]');execFileSync('git',['-C',author,'add','acceptance']);execFileSync('git',['-C',author,'commit','-qm','recorded evidence']);
     const suiteRevision=await acceptanceSuiteRevision(author,'demo');writeFileSync(join(author,'acceptance','demo','results.json'),'[{"id":"AS-01"}]');assert.equal(await acceptanceSuiteRevision(author,'demo'),suiteRevision);
     const wave1=commit('wave one implemented');
-    await withBaselineCheckout(repo,first,async target=>{assert.equal(readFileSync(join(target,'behavior.txt'),'utf8'),'base');});
+    await withCommitCheckout(repo,first,async target=>{assert.equal(readFileSync(join(target,'behavior.txt'),'utf8'),'base');});
     const second=await acceptanceBase(repo);assert.equal(second,wave1);
     await refreshAcceptanceWorktree(author,second,repo);
     assert.equal(readFileSync(join(author,'behavior.txt'),'utf8'),'wave one implemented');
     assert.equal(readFileSync(join(author,'acceptance','demo','run.sh'),'utf8'),'echo suite');
     await refreshAcceptanceWorktree(author,second,repo); // repeat is idempotent
     commit('wave two implemented');
-    await withBaselineCheckout(repo,second,async target=>{assert.equal(readFileSync(join(target,'behavior.txt'),'utf8'),'wave one implemented');});
-    const list=git('worktree','list','--porcelain');assert.doesNotMatch(list,/aird-baseline-/);
+    await withCommitCheckout(repo,second,async target=>{assert.equal(readFileSync(join(target,'behavior.txt'),'utf8'),'wave one implemented');});
+    const list=git('worktree','list','--porcelain');assert.doesNotMatch(list,/aird-acceptance-/);
     writeFileSync(join(repo,'behavior.txt'),'uncommitted');await assert.rejects(acceptanceBase(repo),/незакоммиченные/);
     writeFileSync(join(repo,'behavior.txt'),'wave two implemented');writeFileSync(join(repo,'new-code.ts'),'new source');await assert.rejects(acceptanceBase(repo),/незакоммиченные/);
     writeFileSync(join(author,'acceptance','demo','run.sh'),'dirty suite');await assert.rejects(refreshAcceptanceWorktree(author,git('rev-parse','HEAD'),repo),/незакоммиченные/);
@@ -43,7 +43,6 @@ test('the baseline checkout borrows installed dependencies so the project test r
   const { existsSync, lstatSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
-  const { withBaselineCheckout } = await import('../src/worktree.ts');
   const dir = mkdtempSync(join(tmpdir(), 'sf-baseline-deps-'));
   const repo = join(dir, 'repo');
   mkdirSync(repo);
@@ -53,7 +52,7 @@ test('the baseline checkout borrows installed dependencies so the project test r
     writeFileSync(join(repo, '.gitignore'), 'node_modules\n'); writeFileSync(join(repo, 'a.txt'), 'base'); git('add', '-A'); git('commit', '-qm', 'base');
     mkdirSync(join(repo, 'node_modules', '.bin'), { recursive: true });
     const base = git('rev-parse', 'HEAD');
-    const seen = await withBaselineCheckout(repo, base, async (target) => ({ linked: lstatSync(join(target, 'node_modules')).isSymbolicLink(), bin: existsSync(join(target, 'node_modules', '.bin')) }));
+    const seen = await withCommitCheckout(repo, base, async (target) => ({ linked: lstatSync(join(target, 'node_modules')).isSymbolicLink(), bin: existsSync(join(target, 'node_modules', '.bin')) }));
     assert.deepEqual(seen, { linked: true, bin: true });
     assert.ok(existsSync(join(repo, 'node_modules', '.bin')), 'removing the checkout keeps the borrowed dependencies');
   } finally { rmSync(dir, { recursive: true, force: true }); }
